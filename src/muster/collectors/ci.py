@@ -21,6 +21,15 @@ that window), groups the runs by workflow, and emits:
 (for example `ci.yml`), which is stable for as long as the file exists. Run
 ids, SHAs, dates, and counts live in evidence and detail, never in the key.
 
+Run ids in evidence are there to be looked at. `red:` carries `run_id` and
+`html_url` of the failing run that decided the verdict (never a newer
+cancelled or still-running one). Flaky evidence carries `failing_runs`: for
+each flaky event the most recent failing run involved, as run_id, html_url,
+event, created_at, and kind, newest first, at most FLAKY_RUNS_CAP entries.
+For kind `mixed_result` that is the latest failing run on the commit; for
+`passed_on_rerun` it is the run that was re-run, whose earlier attempt
+failed (the id is the same for every attempt of a run).
+
 Rules:
   - Runs triggered by pull requests are ignored, even when the PR's head
     branch happens to share the default branch's name (forks do that).
@@ -59,6 +68,7 @@ NAME = "ci"
 _FAILING = frozenset({"failure", "timed_out", "startup_failure"})
 _PR_EVENTS = frozenset({"pull_request", "pull_request_target", "merge_group"})
 _WORKFLOW_PREFIX = ".github/workflows/"
+FLAKY_RUNS_CAP = 5  # failing runs listed in flaky evidence, newest first
 
 
 def _parse(stamp: Any) -> datetime | None:
@@ -114,9 +124,26 @@ def _verdict(run: dict[str, Any]) -> str | None:
     return None
 
 
+def _recency(run: dict[str, Any]) -> tuple[str, int]:
+    run_id = run.get("id")
+    return (str(run.get("created_at") or ""), run_id if isinstance(run_id, int) else 0)
+
+
+def _failing_run(run: dict[str, Any], kind: str) -> dict[str, Any]:
+    return {
+        "run_id": run.get("id"),
+        "html_url": run.get("html_url"),
+        "event": run.get("event"),
+        "created_at": run.get("created_at"),
+        "kind": kind,
+    }
+
+
 def _flaky_evidence(runs: list[dict[str, Any]], since: datetime) -> dict[str, Any]:
     reruns: list[dict[str, Any]] = []
     by_sha: dict[str, dict[str, set[str]]] = {}
+    last_red: dict[str, dict[str, Any]] = {}  # sha -> its most recent failing run
+    involved: list[tuple[tuple[str, int], dict[str, Any]]] = []
     for run in runs:
         when = _run_time(run)
         verdict = _verdict(run)
@@ -126,6 +153,10 @@ def _flaky_evidence(runs: list[dict[str, Any]], since: datetime) -> dict[str, An
         if sha:
             seen = by_sha.setdefault(sha, {"red": set(), "green": set()})
             seen[verdict].add(str(run.get("event") or "unknown"))
+            if verdict == "red" and (
+                sha not in last_red or _recency(run) > _recency(last_red[sha])
+            ):
+                last_red[sha] = run
         if verdict == "green" and int(run.get("run_attempt") or 1) > 1:
             reruns.append(
                 {
@@ -134,6 +165,7 @@ def _flaky_evidence(runs: list[dict[str, Any]], since: datetime) -> dict[str, An
                     "url": run.get("html_url"),
                 }
             )
+            involved.append((_recency(run), _failing_run(run, "passed_on_rerun")))
     flips = [
         {
             "sha": sha[:12],
@@ -143,7 +175,14 @@ def _flaky_evidence(runs: list[dict[str, Any]], since: datetime) -> dict[str, An
         for sha, seen in sorted(by_sha.items())
         if seen["red"] and seen["green"]
     ]
+    involved += [
+        (_recency(last_red[sha]), _failing_run(last_red[sha], "mixed_result"))
+        for sha, seen in by_sha.items()
+        if seen["red"] and seen["green"]
+    ]
+    involved.sort(key=lambda pair: pair[0], reverse=True)
     return {
+        "failing_runs": [entry for _, entry in involved[:FLAKY_RUNS_CAP]],
         "passed_on_rerun": reruns[:10],
         "mixed_result_commits": flips[:10],
         "events": len(reruns) + len(flips),
@@ -213,7 +252,10 @@ def _workflow_findings(
                     "workflow": key,
                     "workflow_id": workflow.get("id"),
                     "branch": branch,
+                    # `latest` is the newest run with a verdict, and that
+                    # verdict is red: this is the failing run itself.
                     "run_id": latest.get("id"),
+                    "html_url": latest.get("html_url"),
                     "run_number": latest.get("run_number"),
                     "conclusion": latest.get("conclusion"),
                     "event": latest.get("event"),

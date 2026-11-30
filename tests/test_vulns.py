@@ -527,6 +527,7 @@ def test_one_finding_per_package_and_advisory_with_evidence():
         "lockfiles": ["uv.lock"],
         "dependency": "transitive",
         "dev": False,
+        "scope": "runtime",
         "advisory": "GHSA-h5c8-rqwp-cp95",
         "installed": ["3.1.2"],
         "fixed": ["3.1.3"],
@@ -949,3 +950,192 @@ def test_uv_lock_covers_loose_requirements_files():
     findings, ctx, _, _ = run(files)
     assert findings == []
     assert not ctx.errors
+
+
+# -- runtime or development: reachability in uv.lock -------------------------------
+
+
+def uv_lock(root: str, *packages: str) -> str:
+    out = ["version = 1", 'requires-python = ">=3.12"', "", root.strip(), ""]
+    for spec in packages:
+        name, _, rest = spec.partition("\n")
+        out += [
+            "[[package]]",
+            f'name = "{name}"',
+            'version = "1.0.0"',
+            'source = { registry = "https://pypi.org/simple" }',
+            rest.strip(),
+            "",
+        ]
+    return "\n".join(out)
+
+
+# A project with no runtime dependencies at all: everything arrives through
+# the dev group, two and three edges down, one of them through an extra.
+DEV_ONLY_ROOT = """
+[[package]]
+name = "widget"
+version = "0.1.0"
+source = { virtual = "." }
+
+[package.dev-dependencies]
+dev = [
+    { name = "test-plugin" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "test-plugin", specifier = "==1.0.0" }]
+"""
+DEV_ONLY_LOCK = uv_lock(
+    DEV_ONLY_ROOT,
+    'test-plugin\ndependencies = [\n    { name = "big-app", extra = ["images"] },\n]',
+    'big-app\ndependencies = [\n    { name = "tiny" },\n]\n\n'
+    '[package.optional-dependencies]\nimages = [\n    { name = "pillow" },\n]\n'
+    'unused = [\n    { name = "never" },\n]',
+    "tiny",
+    "pillow",
+    "never",
+)
+
+
+def test_uv_lock_packages_reachable_only_through_a_dev_group_are_dev():
+    parsed = pins(vulns.parse_uv_lock(DEV_ONLY_LOCK))
+    assert parsed[("test-plugin", "1.0.0")].dev is True
+    assert parsed[("test-plugin", "1.0.0")].direct is True
+    for name in ("big-app", "tiny", "pillow"):
+        assert parsed[(name, "1.0.0")].dev is True, name
+        assert parsed[(name, "1.0.0")].direct is False, name
+    # Only reachable through an extra nobody asked for: not provably either.
+    assert parsed[("never", "1.0.0")].dev is None
+
+
+def test_uv_lock_runtime_reachability_wins_over_dev_and_follows_extras():
+    root = """
+[[package]]
+name = "widget"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "web", extra = ["http2"] },
+]
+
+[package.optional-dependencies]
+images = [
+    { name = "pillow" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "test-plugin" },
+]
+"""
+    lock = uv_lock(
+        root,
+        'web\ndependencies = [\n    { name = "tiny" },\n]\n\n'
+        '[package.optional-dependencies]\nhttp2 = [\n    { name = "h2" },\n]\n'
+        'cli = [\n    { name = "clicky" },\n]',
+        'test-plugin\ndependencies = [\n    { name = "tiny" },\n    { name = "web", extra = ["cli"] },\n'
+        '    { name = "linty" },\n]',
+        "tiny",
+        "h2",
+        "clicky",
+        "linty",
+        "pillow",
+    )
+    parsed = {name: pin for (name, _), pin in pins(vulns.parse_uv_lock(lock)).items()}
+    # Shared by the runtime tree and the dev tree: runtime.
+    assert parsed["tiny"].dev is False
+    assert parsed["web"].dev is False
+    # The extra the root asks for is runtime; the one only tests ask for is dev.
+    assert parsed["h2"].dev is False
+    assert parsed["clicky"].dev is True
+    assert parsed["linty"].dev is True
+    # An extra of the project itself is a published install option: runtime.
+    assert parsed["pillow"].dev is False
+    assert parsed["pillow"].direct is True
+
+
+def test_uv_lock_without_a_project_entry_uses_the_manifest_or_says_unknown():
+    packages = ('app-dep\ndependencies = [\n    { name = "tiny" },\n]', "tiny", "linty")
+    manifest = """
+[manifest]
+requirements = [{ name = "app-dep" }]
+
+[manifest.dependency-groups]
+dev = [{ name = "linty" }]
+"""
+    parsed = {n: p for (n, _), p in pins(vulns.parse_uv_lock(uv_lock(manifest, *packages))).items()}
+    assert (parsed["tiny"].dev, parsed["tiny"].direct) == (False, False)
+    assert (parsed["linty"].dev, parsed["linty"].direct) == (True, True)
+
+    parsed = {n: p for (n, _), p in pins(vulns.parse_uv_lock(uv_lock("", *packages))).items()}
+    assert {(p.dev, p.direct) for p in parsed.values()} == {(None, None)}
+
+
+def test_transitive_dev_only_package_from_uv_lock_is_capped():
+    files = {("widget", "uv.lock"): DEV_ONLY_LOCK}
+    osv = FakeOSV(
+        vulnerable={("PyPI", "pillow", "1.0.0"): ["GHSA-pil1-pil1-pil1"]},
+        advisories={
+            "GHSA-pil1-pil1-pil1": advisory(
+                "GHSA-pil1-pil1-pil1", "pillow", database_specific={"severity": "CRITICAL"}
+            )
+        },
+    )
+    (finding,) = run(files, osv)[0]
+    assert finding.severity == "high"
+    assert finding.evidence["dev"] is True
+    assert finding.evidence["scope"] == "development"
+    assert finding.evidence["severity_before_dev_cap"] == "critical"
+    assert "transitive development dependency" in finding.detail
+
+
+def test_scope_is_unknown_and_uncapped_where_the_lockfile_cannot_tell():
+    assert all(p.dev is None for p in vulns.parse_cargo_lock(CARGO_LOCK))
+    assert all(p.dev is None for p in vulns.parse_requirements("pytest==8.2.0\n").pins)
+
+    files = {("widget", "requirements-dev.txt"): "pytest==8.2.0\n"}
+    osv = FakeOSV(
+        vulnerable={("PyPI", "pytest", "8.2.0"): ["GHSA-tst1-tst1-tst1"]},
+        advisories={
+            "GHSA-tst1-tst1-tst1": advisory(
+                "GHSA-tst1-tst1-tst1", "pytest", database_specific={"severity": "CRITICAL"}
+            )
+        },
+    )
+    (finding,) = run(files, osv)[0]
+    assert finding.severity == "critical"
+    assert finding.evidence["dev"] is None
+    assert finding.evidence["scope"] == "unknown"
+
+
+def test_a_package_pinned_as_dev_in_one_lockfile_and_runtime_in_another_is_runtime():
+    scan = vulns.RepoScan(Repo(name="widget"))
+    scan.add(vulns.Pin("PyPI", "pillow", "1.0.0", dev=True), "uv.lock")
+    assert scan.installed[("PyPI", "pillow")].dev is True
+    scan.add(vulns.Pin("PyPI", "pillow", "1.0.0"), "requirements.txt")
+    assert scan.installed[("PyPI", "pillow")].dev is None
+    scan.add(vulns.Pin("PyPI", "pillow", "1.0.0", dev=False), "backend/uv.lock")
+    assert scan.installed[("PyPI", "pillow")].dev is False
+    scan.add(vulns.Pin("PyPI", "pillow", "1.0.0", dev=True), "api/uv.lock")
+    assert scan.installed[("PyPI", "pillow")].dev is False
+
+
+def test_roll_up_of_a_dev_only_package_is_capped_and_says_how_many_were_lowered():
+    ids = [f"GHSA-pil{i}-pil{i}-pil{i}" for i in range(1, 7)]
+    levels = ["CRITICAL", "CRITICAL", "HIGH", "MODERATE", "MODERATE", "LOW"]
+    osv = FakeOSV(
+        vulnerable={("PyPI", "pillow", "1.0.0"): ids},
+        advisories={
+            i: advisory(i, "pillow", database_specific={"severity": level})
+            for i, level in zip(ids, levels, strict=True)
+        },
+    )
+    (finding,) = run({("widget", "uv.lock"): DEV_ONLY_LOCK}, osv)[0]
+    assert finding.key == "PyPI/pillow/many"
+    assert finding.severity == "high"
+    assert finding.evidence["scope"] == "development"
+    assert finding.evidence["by_severity"] == {"high": 3, "medium": 2, "low": 1}
+    assert finding.evidence["lowered_by_dev_cap"] == 2

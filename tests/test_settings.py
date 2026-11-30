@@ -344,3 +344,25 @@ def test_bare_repo_with_everything_off():
         "no-license": "info",
     }
     assert ctx.errors == []
+
+
+def test_titles_do_not_change_with_the_default_branch_name():
+    def findings_for(branch):
+        quoted = branch.replace("/", "%2F")
+        routes = healthy_routes(default_branch=branch)
+        del routes["repos/octo/widget/branches/main/protection"]
+        del routes["repos/octo/widget/rules/branches/main"]
+        unprotected, _ = run(dict(routes))
+        routes[f"repos/octo/widget/branches/{quoted}/protection"] = {"required_status_checks": None}
+        unchecked, _ = run(routes, files={("widget", ".github/workflows/ci.yml"): "on: push\n"})
+        return by_key(unprotected)["no-branch-protection"], by_key(unchecked)[
+            "no-required-status-checks"
+        ]
+
+    for branch in ("main", "master", "release/1.x"):
+        unprotected, unchecked = findings_for(branch)
+        assert unprotected.title == "Default branch has no branch protection and no ruleset"
+        assert unchecked.title == "Default branch is protected but no status check is required"
+        for finding in (unprotected, unchecked):
+            assert finding.evidence["branch"] == branch
+            assert branch in finding.detail

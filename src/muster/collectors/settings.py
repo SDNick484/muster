@@ -37,6 +37,11 @@ it; that is reported through ctx.error (unread), not as a finding. A 403 or
 404 from the secret scanning alerts API means not enabled or not visible and
 is silent, as is a 403 from the vulnerability alerts API.
 
+Titles are the same for every repo with the same finding (the report
+collapses identical findings across repos by title), so they never carry the
+branch name; that is in detail and evidence. The one title that varies,
+`secret-scanning`, varies by which switch is off.
+
 Thresholds (ctx.threshold):
 
   settings_active_days  30
@@ -141,9 +146,9 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             add(
                 "no-required-status-checks",
                 "low",
-                f"{branch} is protected but no status check is required",
+                "Default branch is protected but no status check is required",
                 "The repo has workflows, yet nothing has to pass before a change "
-                "lands on the default branch.",
+                f"lands on the default branch ({branch}).",
                 {"branch": branch, **states},
                 f"{base}/settings/branches",
             )
@@ -168,9 +173,9 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
         add(
             "no-branch-protection",
             "medium" if active else "low",
-            f"{branch} has no branch protection and no ruleset",
+            "Default branch has no branch protection and no ruleset",
             "Anyone with write access, including a leaked token, can push or "
-            "force-push straight to the default branch. "
+            f"force-push straight to the default branch ({branch}). "
             + (
                 f"The repo was pushed within the last {days} days."
                 if active

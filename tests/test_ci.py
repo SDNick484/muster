@@ -269,3 +269,77 @@ def test_null_fields_do_not_crash():
     (finding,) = ci.collect(ctx)
     assert finding.key == "red:x.yml"
     assert ctx.errors == []
+
+
+def test_flaky_evidence_names_the_most_recent_failing_run_of_each_event():
+    sha, other = "d" * 40, "f" * 40
+    runs = [
+        run(9, 0.5),
+        run(8, 1, "success", sha=other),
+        run(7, 2, "timed_out", sha=other, event="workflow_dispatch"),
+        run(6, 3, attempt=3),
+        run(5, 4, "success", sha=sha),
+        run(4, 5, "failure", sha=sha, event="schedule"),
+        run(3, 6, "failure", sha=sha, event="schedule"),
+        run(2, 7, "cancelled", sha=sha),
+    ]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], runs)), "widget")
+    (finding,) = ci.collect(ctx)
+    assert finding.key == "flaky:ci.yml"
+    assert finding.evidence["events"] == 3
+    assert finding.evidence["failing_runs"] == [
+        {
+            "run_id": 7,
+            "html_url": "https://github.com/octo/widget/actions/runs/7",
+            "event": "workflow_dispatch",
+            "created_at": stamp(2),
+            "kind": "mixed_result",
+        },
+        {
+            "run_id": 6,
+            "html_url": "https://github.com/octo/widget/actions/runs/6",
+            "event": "push",
+            "created_at": stamp(3),
+            "kind": "passed_on_rerun",
+        },
+        {
+            "run_id": 4,
+            "html_url": "https://github.com/octo/widget/actions/runs/4",
+            "event": "schedule",
+            "created_at": stamp(5),
+            "kind": "mixed_result",
+        },
+    ]
+
+
+def test_flaky_failing_runs_are_capped_and_the_key_does_not_move():
+    runs = [run(50, 0.1)]
+    for i in range(1, 9):
+        sha = f"{i:040x}"
+        runs += [run(2 * i + 1, i, "success", sha=sha), run(2 * i, i + 0.1, "failure", sha=sha)]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], runs)), "widget")
+    (finding,) = ci.collect(ctx)
+    assert finding.id == "ci:widget:flaky:ci.yml"
+    assert finding.evidence["events"] == 8
+    listed = finding.evidence["failing_runs"]
+    assert len(listed) == ci.FLAKY_RUNS_CAP < 8
+    assert [r["run_id"] for r in listed] == [2, 4, 6, 8, 10][: ci.FLAKY_RUNS_CAP]
+
+
+def test_red_evidence_run_id_is_the_failing_run_not_a_newer_undecided_one():
+    sha = "e" * 40
+    runs = [
+        run(6, 0.1, None, status="in_progress"),
+        run(5, 0.5, "cancelled"),
+        run(4, 1, "failure"),
+        run(3, 2, "failure", sha=sha),
+        run(2, 3, "success", sha=sha),
+    ]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], runs)), "widget")
+    (finding,) = ci.collect(ctx)
+    assert finding.key == "red:ci.yml"
+    assert finding.evidence["run_id"] == 4
+    assert finding.evidence["html_url"] == "https://github.com/octo/widget/actions/runs/4"
+    assert finding.evidence["conclusion"] == "failure"
+    assert finding.url == "https://github.com/octo/widget/actions/runs/4"
+    assert [r["run_id"] for r in finding.evidence["flaky"]["failing_runs"]] == [3]

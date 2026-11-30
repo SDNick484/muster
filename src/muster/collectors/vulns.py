@@ -37,8 +37,16 @@ Findings
         below 9 high, else critical), else critical for a malicious
         package report (MAL id), else medium. Evidence says which rule
         applied, the installed version(s), the fixed version(s) above the
-        installed one, the lockfile(s), and whether the package is a direct
-        or a transitive dependency when the lockfile can tell.
+        installed one, the lockfile(s), whether the package is a direct
+        or a transitive dependency when the lockfile can tell, and its
+        scope: `dev` true (development-only), false (runtime), or null with
+        `scope: unknown`. uv.lock: runtime means reachable from the root
+        project's dependencies or extras through the lock's dependency
+        edges; reachable only from dependency groups is development; extras
+        of the root count as runtime (see parse_uv_lock). package-lock.json:
+        npm's own `dev` flag, which npm already computes over the whole
+        tree (`devOptional` and `optional` packages count as runtime).
+        Cargo.lock and requirements files do not record it: unknown.
     `unpinned`   info
         The repo declares dependencies for an ecosystem but pins none of
         them in a lockfile muster can read, or a requirements file has
@@ -64,10 +72,11 @@ Thresholds (ctx.threshold):
     vulns_rollup_over      5       more advisories than this for one package
                                    in one repo become one roll-up finding;
                                    0 never rolls up
-    vulns_dev_cap          "high"  findings for packages the lockfile marks
-                                   as development-only are capped at this
+    vulns_dev_cap          "high"  findings for packages the lockfile shows
+                                   to be development-only are capped at this
                                    severity, since critical is reserved for
-                                   runtime dependencies; "" means no cap
+                                   runtime dependencies; unknown scope is
+                                   not capped; "" means no cap
     vulns_detail_workers   8       threads fetching advisory details from OSV
 
 API calls per repo: one root listing, up to three more listings, and one
@@ -150,7 +159,10 @@ class Pin:
     name: str
     version: str
     direct: bool | None = None  # None: the lockfile format cannot tell
-    dev: bool = False
+    # True: only development installs pull it in. False: runtime. None: the
+    # lockfile does not say (requirements files, Cargo.lock) or it could not
+    # be worked out; never treated as development.
+    dev: bool | None = None
 
     @property
     def query(self) -> tuple[str, str, str]:
@@ -167,41 +179,138 @@ def _is_pypi_registry(url: Any) -> bool:
     )
 
 
+def _uv_extra(name: Any) -> str:
+    return normalize_pypi(str(name))
+
+
 def parse_uv_lock(text: str) -> list[Pin]:
-    """Registry packages in a uv.lock. Raises ValueError on bad TOML."""
+    """Registry packages in a uv.lock. Raises ValueError on bad TOML.
+
+    uv.lock is a graph. Each [[package]] lists its own `dependencies` (edges
+    to other entries, each optionally switching on `extra`s of its target),
+    `[package.optional-dependencies]` (the edges an extra adds), and, on
+    project entries, `[package.dev-dependencies]` (dependency groups). A
+    package is runtime only when it can be reached from a root project's
+    `dependencies` or extras along those edges; one reached only from
+    dependency groups is development-only, however deep it sits. The roots
+    are the workspace members named in `[manifest] members`, or without that
+    table the entries with a `virtual` or `editable` source. A lock for a
+    project-less root keeps its requirements under `[manifest]` instead.
+
+    Extras of a root project count as runtime: they are published install
+    options (`pip install project[extra]`), and treating them as development
+    would cap a finding that may be shipping. The dev cap is therefore only
+    applied to what is provably reachable from dependency groups alone.
+
+    When no root can be identified, or a package is reachable from none,
+    `direct` and `dev` are None (unknown) instead of a guess.
+    """
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ValueError(f"not valid TOML: {exc}") from exc
     packages = [p for p in data.get("package", []) if isinstance(p, dict)]
 
-    # The project itself and workspace members are the entries without a
-    # registry source; what they depend on is "direct".
-    runtime: set[str] = set()
-    dev_only: set[str] = set()
-    for package in packages:
-        source = package.get("source") or {}
-        if "registry" in source or "git" in source or "url" in source:
-            continue
-        for dep in package.get("dependencies", []):
-            if isinstance(dep, dict) and dep.get("name"):
-                runtime.add(normalize_pypi(dep["name"]))
-        for group, names in (("optional-dependencies", runtime), ("dev-dependencies", dev_only)):
-            for deps in (package.get(group) or {}).values():
-                for dep in deps or []:
-                    if isinstance(dep, dict) and dep.get("name"):
-                        names.add(normalize_pypi(dep["name"]))
-    dev_only -= runtime
-    direct = runtime | dev_only
+    by_name: dict[str, list[int]] = {}
+    for index, package in enumerate(packages):
+        if package.get("name"):
+            by_name.setdefault(normalize_pypi(str(package["name"])), []).append(index)
+
+    def local(package: dict[str, Any]) -> bool:
+        source = package.get("source")
+        return isinstance(source, dict) and ("virtual" in source or "editable" in source)
+
+    manifest = data.get("manifest") if isinstance(data.get("manifest"), dict) else {}
+    members = manifest.get("members")
+    if isinstance(members, list) and members:
+        names = {normalize_pypi(str(m)) for m in members}
+        roots = [
+            i
+            for i, p in enumerate(packages)
+            if normalize_pypi(str(p.get("name") or "")) in names
+            and not _is_pypi_registry((p.get("source") or {}).get("registry"))
+        ]
+    else:
+        roots = [i for i, p in enumerate(packages) if local(p)]
+
+    def targets(dep: Any) -> list[tuple[int, str | None]]:
+        """(package index, extra or None) nodes one dependency edge leads to."""
+        if not isinstance(dep, dict) or not dep.get("name"):
+            return []
+        found = by_name.get(normalize_pypi(str(dep["name"])), [])
+        # A forked resolution pins one name at several versions; the edge
+        # says which. Without a version (or a match) take them all.
+        exact = [i for i in found if str(packages[i].get("version")) == str(dep.get("version"))]
+        extras = dep.get("extra") if isinstance(dep.get("extra"), list) else []
+        return [
+            (i, extra)
+            for i in (exact or found)
+            for extra in (None, *(_uv_extra(e) for e in extras))
+        ]
+
+    def edges(index: int, extra: str | None) -> list[Any]:
+        package = packages[index]
+        if extra is None:
+            deps = package.get("dependencies")
+        else:
+            optional = package.get("optional-dependencies")
+            optional = optional if isinstance(optional, dict) else {}
+            deps = next((v for k, v in optional.items() if _uv_extra(k) == extra), None)
+        return deps if isinstance(deps, list) else []
+
+    def groups(table: Any) -> list[Any]:
+        if not isinstance(table, dict):
+            return []
+        return [dep for deps in table.values() if isinstance(deps, list) for dep in deps]
+
+    def reach(seeds: list[Any]) -> set[int]:
+        stack = [node for dep in seeds for node in targets(dep)]
+        seen: set[tuple[int, str | None]] = set()
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(t for dep in edges(*node) for t in targets(dep))
+        return {index for index, _ in seen}
+
+    runtime_seeds: list[Any] = []
+    dev_seeds: list[Any] = []
+    for index in roots:
+        package = packages[index]
+        if isinstance(package.get("dependencies"), list):
+            runtime_seeds += package["dependencies"]
+        runtime_seeds += groups(package.get("optional-dependencies"))
+        dev_seeds += groups(package.get("dev-dependencies"))
+    if isinstance(manifest.get("requirements"), list):
+        runtime_seeds += manifest["requirements"]
+    dev_seeds += groups(manifest.get("dependency-groups"))
+
+    known = bool(roots or runtime_seeds or dev_seeds)
+    runtime = reach(runtime_seeds)
+    dev_only = reach(dev_seeds) - runtime
+    direct = {i for dep in runtime_seeds + dev_seeds for i, _ in targets(dep)}
 
     pins: list[Pin] = []
-    for package in packages:
+    for index, package in enumerate(packages):
         source = package.get("source") or {}
         name, version = package.get("name"), package.get("version")
         if not name or not version or not _is_pypi_registry(source.get("registry")):
             continue
-        norm = normalize_pypi(str(name))
-        pins.append(Pin(PYPI, norm, str(version), direct=norm in direct, dev=norm in dev_only))
+        dev: bool | None = None
+        if index in runtime:
+            dev = False
+        elif index in dev_only:
+            dev = True
+        pins.append(
+            Pin(
+                PYPI,
+                normalize_pypi(str(name)),
+                str(version),
+                direct=(index in direct) if known else None,
+                dev=dev,
+            )
+        )
     return pins
 
 
@@ -321,7 +430,12 @@ def parse_package_lock(text: str) -> list[Pin]:
 
 
 def parse_cargo_lock(text: str) -> list[Pin]:
-    """crates.io packages in a Cargo.lock."""
+    """crates.io packages in a Cargo.lock.
+
+    Cargo.lock merges [dependencies], [dev-dependencies], and
+    [build-dependencies] into one list per package, so runtime versus
+    development cannot be told from it: `dev` stays None (unknown).
+    """
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -351,7 +465,7 @@ class _Installed:
     versions: set[str] = field(default_factory=set)
     lockfiles: set[str] = field(default_factory=set)
     direct: bool | None = None
-    dev: bool = True
+    dev: bool | None = None  # as Pin.dev, combined over every pin of the package
 
 
 @dataclass
@@ -366,11 +480,17 @@ class RepoScan:
 
     def add(self, pin: Pin, lockfile: str) -> None:
         entry = self.installed.setdefault((pin.ecosystem, pin.name), _Installed())
+        # Runtime anywhere wins, then unknown; development only if every pin is.
+        if not entry.versions:
+            entry.dev = pin.dev
+        elif entry.dev is False or pin.dev is False:
+            entry.dev = False
+        elif entry.dev is None or pin.dev is None:
+            entry.dev = None
         entry.versions.add(pin.version)
         entry.lockfiles.add(lockfile)
         if pin.direct is not None:
             entry.direct = bool(entry.direct) or pin.direct
-        entry.dev = entry.dev and pin.dev
 
     def pinned_ecosystems(self) -> set[str]:
         return {eco for eco, _ in self.installed}
@@ -898,6 +1018,7 @@ def _vuln_findings(
             "lockfiles": lockfiles,
             "dependency": relation,
             "dev": installed.dev,
+            "scope": {True: "development", False: "runtime", None: "unknown"}[installed.dev],
         }
 
         records: list[dict[str, Any]] = []
@@ -1004,6 +1125,7 @@ def _rollup_finding(
             "by_severity": counts,
             "fixed_by_upgrading_to": clears_all,
             "without_fix": unfixed,
+            "lowered_by_dev_cap": sum(1 for r in records if "severity_before_dev_cap" in r),
             "advisories": [
                 {
                     "id": r["advisory"],
