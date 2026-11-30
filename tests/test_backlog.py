@@ -111,11 +111,12 @@ def test_green_pr_is_ready_low_then_medium_after_a_week():
     )
     findings, ctx, _ = collect(table)
     by_id = {f.id: f for f in findings}
-    assert set(by_id) == {"backlog:widget:ready:pr-7", "backlog:widget:ready:pr-8"}
-    assert by_id["backlog:widget:ready:pr-7"].severity == "low"
-    assert by_id["backlog:widget:ready:pr-7"].evidence["waiting_days"] == 2
-    assert by_id["backlog:widget:ready:pr-8"].severity == "medium"
-    assert by_id["backlog:widget:ready:pr-8"].url == "https://github.com/octo/widget/pull/8"
+    assert set(by_id) == {"backlog:widget:pr-7", "backlog:widget:pr-8"}
+    assert all(f.evidence["state"] == "ready" for f in findings)
+    assert by_id["backlog:widget:pr-7"].severity == "low"
+    assert by_id["backlog:widget:pr-7"].evidence["waiting_days"] == 2
+    assert by_id["backlog:widget:pr-8"].severity == "medium"
+    assert by_id["backlog:widget:pr-8"].url == "https://github.com/octo/widget/pull/8"
     assert ctx.errors == []
 
 
@@ -158,26 +159,72 @@ def test_stale_pr_low_with_reason():
     )
     findings, _, _ = collect(table)
     by_key = {f.key: f for f in findings}
-    assert set(by_key) == {"stale:pr-1", "stale:pr-2"}
-    assert all(f.severity == "low" for f in findings)
-    assert by_key["stale:pr-1"].evidence["age_days"] == 45
-    assert "checks are failing" in by_key["stale:pr-1"].detail
-    assert "draft" in by_key["stale:pr-2"].detail
+    assert set(by_key) == {"pr-1", "pr-2"}
+    assert all(f.severity == "low" and f.evidence["state"] == "stale" for f in findings)
+    assert by_key["pr-1"].evidence["age_days"] == 45
+    assert "checks are failing" in by_key["pr-1"].detail
+    assert "draft" in by_key["pr-2"].detail
 
 
 def test_ready_wins_over_stale():
     table = routes("widget", pulls=[pr(1, 90)], check_runs={1: checks("success")}, reviews={1: []})
     findings, _, _ = collect(table)
-    assert [f.key for f in findings] == ["ready:pr-1"]
+    assert [(f.key, f.evidence["state"]) for f in findings] == [("pr-1", "ready")]
     assert findings[0].severity == "low"  # green for one day, however old the PR
 
 
-def test_check_inspection_is_capped_per_repo():
-    pulls = [pr(n, 2) for n in range(1, 6)]
-    table = routes("widget", pulls=pulls, check_runs={n: checks("failure") for n in range(1, 6)})
-    _, ctx, gh = collect(table, thresholds={"backlog_max_prs_checked": 2})
-    checked = [c for c in gh.calls if "/check-runs" in c[1]]
-    assert len(checked) == 2
+def test_one_key_per_pr_whether_it_is_ready_or_stale():
+    # A PR whose checks flip used to trade `ready:pr-1` for `stale:pr-1`:
+    # one resolved and one new for the same pull request.
+    def night(*conclusions):
+        table = routes(
+            "widget", pulls=[pr(1, 90)], check_runs={1: checks(*conclusions)}, reviews={1: []}
+        )
+        (finding,) = collect(table)[0]
+        return finding
+
+    green, failing = night("success"), night("success", "failure")
+    assert green.id == failing.id == "backlog:widget:pr-1"
+    assert (green.evidence["state"], failing.evidence["state"]) == ("ready", "stale")
+    assert green.title != failing.title
+    assert "waiting for a merge" in green.title
+    assert "open for more than 30 days" in failing.title
+
+
+def test_prs_past_the_inspection_cap_are_said_to_be_uninspected_not_dropped():
+    # #1 and #2 are inspected. #3 is old enough to be a finding by age alone.
+    # #4 and #5 are young: whether they are ready is not known, and saying
+    # nothing would resolve a `ready` finding from the night before.
+    pulls = [pr(1, 50), pr(2, 50), pr(3, 40), pr(4, 2), pr(5, 2)]
+    table = routes(
+        "widget",
+        pulls=pulls,
+        check_runs={n: checks("success") for n in range(1, 6)},
+        reviews={n: [] for n in range(1, 6)},
+    )
+    findings, ctx, gh = collect(table, thresholds={"backlog_max_prs_checked": 2})
+    assert len([c for c in gh.calls if "/check-runs" in c[1]]) == 2
+    by_key = {f.key: f for f in findings}
+    assert {k: f.evidence["state"] for k, f in by_key.items()} == {
+        "pr-1": "ready",
+        "pr-2": "ready",
+        "pr-3": "stale",
+    }
+    assert by_key["pr-3"].evidence["checks"] == {"state": "not_inspected", "total": 0}
+    assert "not looked at" in by_key["pr-3"].detail
+    assert sorted((e.repo, e.check) for e in ctx.errors) == [("widget", "pr-4"), ("widget", "pr-5")]
+
+    # With room for all of them nothing is unread.
+    findings, ctx, _ = collect(table)
+    assert {f.key for f in findings} == {"pr-1", "pr-2", "pr-3", "pr-4", "pr-5"}
+    assert ctx.errors == []
+
+
+def test_drafts_and_review_requested_prs_do_not_use_up_the_cap_or_count_as_uninspected():
+    pulls = [pr(1, 2, draft=True), pr(2, 2, reviewers=[{"login": "sam"}]), pr(3, 2)]
+    table = routes("widget", pulls=pulls, check_runs={3: checks("success")}, reviews={3: []})
+    findings, ctx, _ = collect(table, thresholds={"backlog_max_prs_checked": 1})
+    assert [f.key for f in findings] == ["pr-3"]
     assert ctx.errors == []
 
 
@@ -239,19 +286,34 @@ def test_keys_are_stable_when_volatile_data_changes():
     one, _, _ = collect(first)
     two, _, _ = collect(second)
     assert sorted(f.id for f in one) == sorted(f.id for f in two)
-    assert {f.key for f in one} == {"ready:pr-7", "stale:pr-9", "dependabot-prs", "prompt-issues"}
-    ready = [next(f for f in fs if f.key == "ready:pr-7") for fs in (one, two)]
+    assert {f.key for f in one} == {"pr-7", "pr-9", "dependabot-prs", "prompt-issues"}
+    ready = [next(f for f in fs if f.key == "pr-7") for fs in (one, two)]
     assert [f.severity for f in ready] == ["low", "medium"]
+
+
+FORBIDDEN = (
+    "gh: Resource not accessible by personal access token (HTTP 403)",
+    "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+    "gh: You have triggered an abuse detection mechanism. Please wait. (HTTP 403)",
+    "gh: Forbidden (HTTP 403)",
+)
 
 
 def test_one_failing_repo_does_not_lose_the_other():
     table = routes("gadget", issues=[issue(1, "Prompt: one")])
     table["repos/octo/widget/pulls"] = GHError("Server Error", 500)
+    table["repos/octo/widget/issues"] = [issue(2, "Prompt: two")]
     findings, ctx, _ = collect(table, "widget", "gadget")
-    assert [f.id for f in findings] == ["backlog:gadget:prompt-issues"]
-    (error,) = ctx.errors
-    assert (error.collector, error.repo) == ("backlog", "widget")
-    assert "500" in error.message
+    # The issues of the failing repo were still read.
+    assert sorted(f.id for f in findings) == [
+        "backlog:gadget:prompt-issues",
+        "backlog:widget:prompt-issues",
+    ]
+    assert sorted((e.collector, e.repo, e.check) for e in ctx.errors) == [
+        ("backlog", "widget", "dependabot-prs"),
+        ("backlog", "widget", "pr"),
+    ]
+    assert all("500" in e.message for e in ctx.errors)
 
 
 def test_not_available_parts_are_skipped_without_error():
@@ -259,30 +321,73 @@ def test_not_available_parts_are_skipped_without_error():
         # widget: nothing routed, so pulls and issues both answer 404.
         "repos/octo/gadget/pulls": [bot_pr(1, 5)],
         "repos/octo/gadget/issues": GHError("Issues are disabled for this repo", 410),
-        "repos/octo/gizmo/pulls": GHError("Resource not accessible", 403),
-        "repos/octo/gizmo/issues": [issue(1, "Prompt: one")],
     }
-    findings, ctx, _ = collect(table, "widget", "gadget", "gizmo")
-    assert sorted(f.id for f in findings) == [
-        "backlog:gadget:dependabot-prs",
-        "backlog:gizmo:prompt-issues",
-    ]
+    findings, ctx, _ = collect(table, "widget", "gadget")
+    assert sorted(f.id for f in findings) == ["backlog:gadget:dependabot-prs"]
     assert ctx.errors == []
 
 
-def test_unreadable_checks_leave_the_pr_unflagged():
-    # No check-runs route: 404, so the PR cannot be called ready.
-    findings, ctx, _ = collect(routes("widget", pulls=[pr(1, 2)]))
-    assert findings == []
-    assert ctx.errors == []
+def test_every_403_on_pulls_is_unread_never_an_empty_backlog():
+    # "Resource not accessible" used to read as "no pull requests", and the
+    # next diff resolved every PR finding.
+    for message in FORBIDDEN:
+        table = routes("widget", issues=[issue(1, "Prompt: one")])
+        table["repos/octo/widget/pulls"] = GHError(message, 403)
+        findings, ctx, _ = collect(table)
+        assert [f.key for f in findings] == ["prompt-issues"]
+        assert sorted(e.check for e in ctx.errors) == ["dependabot-prs", "pr"]
 
 
-def test_rate_limit_403_is_an_error():
-    table = routes("widget")
-    table["repos/octo/widget/issues"] = GHError("API rate limit exceeded", 403)
+def test_every_403_on_issues_is_unread_for_the_prompt_count_only():
+    for message in FORBIDDEN:
+        table = routes("widget", pulls=[bot_pr(1, 5)])
+        table["repos/octo/widget/issues"] = GHError(message, 403)
+        findings, ctx, _ = collect(table)
+        assert [f.key for f in findings] == ["dependabot-prs"]
+        assert [(e.repo, e.check) for e in ctx.errors] == [("widget", "prompt-issues")]
+
+
+def test_unreadable_checks_are_an_error_for_that_pr_not_a_quiet_unknown():
+    # A young PR that was `ready` last night: no finding, but held as unread.
+    for error in (None, *(GHError(m, 403) for m in FORBIDDEN), GHError("gh timed out")):
+        table = routes("widget", pulls=[pr(1, 2), pr(2, 2)], check_runs={2: checks("success")},
+                       reviews={2: []})
+        if error is not None:  # None: no route, the fake answers 404
+            table[f"repos/octo/widget/commits/{1:040x}/check-runs"] = error
+        findings, ctx, _ = collect(table)
+        assert [f.key for f in findings] == ["pr-2"]
+        assert [(e.repo, e.check) for e in ctx.errors] == [("widget", "pr-1")]
+
+    # An old one is still a finding by age alone, and says what is not known.
+    table = routes("widget", pulls=[pr(1, 45)])
+    table[f"repos/octo/widget/commits/{1:040x}/check-runs"] = GHError(FORBIDDEN[1], 403)
+    (finding,), ctx, _ = collect(table)
+    assert (finding.key, finding.evidence["state"]) == ("pr-1", "stale")
+    assert finding.evidence["checks"]["state"] == "unknown"
+    assert "could not be read" in finding.detail
+    assert [e.check for e in ctx.errors] == ["pr-1"]
+
+
+def test_unreadable_reviews_do_not_make_a_green_pr_ready():
+    table = routes("widget", pulls=[pr(1, 2)], check_runs={1: checks("success")})
+    table["repos/octo/widget/pulls/1/reviews"] = GHError(FORBIDDEN[0], 403)
     findings, ctx, _ = collect(table)
     assert findings == []
-    assert len(ctx.errors) == 1
+    assert [(e.repo, e.check) for e in ctx.errors] == [("widget", "pr-1")]
+
+
+def test_errors_still_land_on_a_context_without_the_check_argument():
+    class OldContext(Context):
+        def error(self, collector, repo, message):  # the signature before `check`
+            super().error(collector, repo, message)
+
+    table = routes("widget")
+    table["repos/octo/widget/issues"] = GHError(FORBIDDEN[1], 403)
+    ctx = OldContext(
+        gh=FakeGH(routes=table), config=Config(owner="octo"), repos=[Repo(name="widget")], now=NOW
+    )
+    assert backlog.collect(ctx) == []
+    assert [(e.collector, e.repo) for e in ctx.errors] == [("backlog", "widget")]
 
 
 def test_null_fields_do_not_crash():

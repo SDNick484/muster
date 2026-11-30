@@ -306,3 +306,69 @@ def test_only_get_style_calls_are_made():
     files = {("widget", "package.json"): "{}", ("widget", ".github/workflows/ci.yml"): ""}
     _, _, gh = run(files)
     assert {c[0] for c in gh.calls} <= {"ls", "file", "get_paged"}
+
+
+# -- errors name the check they cover ----------------------------------------
+
+
+def test_alerts_failure_shields_only_the_alerts_keys():
+    # A token that can never see alerts errors every night. That must not
+    # keep the unrelated dependabot-config finding from resolving.
+    routes = {
+        ALERTS_PATH.format("widget"): GHError(
+            "gh: Resource not accessible by personal access token (HTTP 403)", 403
+        )
+    }
+    findings, ctx, _ = run({("widget", "package.json"): "{}"}, routes)
+    assert [f.key for f in findings] == ["dependabot-config"]
+    assert [(e.repo, e.check) for e in ctx.errors] == [("widget", "alerts")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GHError("gh: Not Found (HTTP 404)", 404),
+        GHError("gh: Forbidden (HTTP 403)", 403),
+        GHError("gh: API rate limit exceeded for user ID 1. (HTTP 403)", 403),
+        GHError("gh: Server Error (HTTP 502)", 502),
+        GHError("gh timed out after 60.0s"),
+    ],
+)
+def test_every_kind_of_alerts_failure_carries_the_alerts_check(error):
+    findings, ctx, _ = run(routes={ALERTS_PATH.format("widget"): error})
+    assert findings == []
+    assert [e.check for e in ctx.errors] == ["alerts"]
+
+
+def test_only_githubs_own_wording_counts_as_alerts_disabled():
+    routes = {
+        ALERTS_PATH.format("widget"): GHError(
+            "gh: Access to this resource has been disabled by policy (HTTP 403)", 403
+        )
+    }
+    findings, ctx, _ = run(routes=routes)
+    assert findings == []
+    assert [e.check for e in ctx.errors] == ["alerts"]
+
+
+def test_config_read_failure_shields_only_the_config_key():
+    class NoListing(FakeGH):
+        def ls(self, repo, path="", ref=None):
+            raise GHError("gh: Server Error (HTTP 502)", 502)
+
+    gh = NoListing(routes={ALERTS_PATH.format("widget"): [alert("flask", "high", "GHSA-f")]})
+    ctx = Context(gh=gh, config=Config(owner="octo"), repos=[Repo(name="widget")], now=NOW)
+    findings = deps.collect(ctx)
+    assert [f.key for f in findings] == ["alerts"]
+    assert [(e.repo, e.check) for e in ctx.errors] == [("widget", "dependabot-config")]
+
+
+def test_errors_still_land_on_a_context_without_the_check_argument():
+    class OldContext(Context):
+        def error(self, collector, repo, message):  # the signature before `check`
+            super().error(collector, repo, message)
+
+    gh = FakeGH(routes={ALERTS_PATH.format("widget"): GHError("gh: Forbidden (HTTP 403)", 403)})
+    ctx = OldContext(gh=gh, config=Config(owner="octo"), repos=[Repo(name="widget")], now=NOW)
+    assert deps.collect(ctx) == []
+    assert [(e.collector, e.repo) for e in ctx.errors] == [("deps", "widget")]

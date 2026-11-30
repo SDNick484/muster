@@ -1,9 +1,9 @@
 """Repository settings: the switches GitHub leaves off by default.
 
-Per repo, at most six calls: the repo itself, classic branch protection, the
-rules that apply to the default branch, vulnerability alerts, open secret
-scanning alerts, and (only when protection exists without required checks) a
-listing of .github/workflows.
+Per repo, at most five calls: the repo itself, classic branch protection, the
+rules that apply to the default branch, open secret scanning alerts, and
+(only when protection exists without required checks) a listing of
+.github/workflows.
 
 Findings (key, severity):
 
@@ -22,20 +22,42 @@ Findings (key, severity):
   no-required-status-checks       low       Default branch is protected, the
                                             repo has workflows, and nothing
                                             requires a check to pass.
-  vulnerability-alerts-off        low       Dependabot vulnerability alerts are
-                                            disabled.
-  branch-protection-unavailable   info      Private repo where the plan (or the
-                                            token) does not expose branch
-                                            protection, so nothing is claimed.
+  branch-protection-unavailable   info      Private repo whose plan does not
+                                            include branch protection, so
+                                            nothing is claimed.
   security-settings-not-visible   info      Public repo where the token cannot
                                             see security_and_analysis.
   no-license                      info      Public repo with no detected
                                             license.
 
-A 403 reading branch protection on a public repo means the token cannot read
-it; that is reported through ctx.error (unread), not as a finding. A 403 or
-404 from the secret scanning alerts API means not enabled or not visible and
-is silent, as is a 403 from the vulnerability alerts API.
+The Dependabot alerts switch is not looked at here: the deps collector owns
+it (`alerts-disabled`).
+
+What counts as an answer, and what counts as unread
+    "Clean" and "not applicable" are only said on positive evidence:
+
+    - 404 from branch protection or the rules API: there is none.
+    - 403 from either on a private repo with GitHub's plan wording ("Upgrade
+      to GitHub Pro or make this repository public to enable this feature."):
+      the plan does not include it, hence `branch-protection-unavailable`.
+    - 404 from the secret scanning alerts API ("Secret scanning is disabled
+      on this repository."), or a 403 with that same wording: no alerts.
+
+    Every other failure of those calls (any other 403, including rate limits
+    and "Resource not accessible by personal access token", and 5xx or
+    timeouts) goes through ctx.error with the check it leaves open, so the
+    state layer keeps those findings as unread while the repo's other checks
+    still report:
+
+      check="secret-scanning-alerts"   the alerts list could not be read
+      check="no-branch-protection",
+      check="no-required-status-checks",
+      check="branch-protection-unavailable"
+                                       protection or rules could not be read
+                                       and what was read does not settle it
+                                       (one error per check left open)
+
+    A failure reading the repository itself is an error for the whole repo.
 
 Titles are the same for every repo with the same finding (the report
 collapses identical findings across repos by title), so they never carry the
@@ -65,7 +87,33 @@ NAME = "settings"
 DEFAULT_ACTIVE_DAYS = 30
 ALERT_PAGE_LIMIT = 100
 
-PRESENT, ABSENT, UNAVAILABLE = "present", "absent", "unavailable"
+# UNAVAILABLE: GitHub positively said the plan does not include the feature.
+# UNREAD: the call failed and says nothing either way.
+PRESENT, ABSENT, UNAVAILABLE, UNREAD = "present", "absent", "unavailable", "unread"
+
+_BRANCH_CHECKS = (
+    "no-branch-protection",
+    "no-required-status-checks",
+    "branch-protection-unavailable",
+)
+
+
+def _error(ctx: Context, repo: str, message: str, check: str) -> None:
+    try:
+        ctx.error(NAME, repo, message, check=check)
+    except TypeError:  # a Context from before errors could name a check
+        ctx.error(NAME, repo, message)
+
+
+def _describe(exc: GHError) -> str:
+    status = f"HTTP {exc.status}: " if exc.status and f"HTTP {exc.status}" not in str(exc) else ""
+    return f"{status}{exc}"
+
+
+def _plan_limited(exc: GHError) -> bool:
+    """GitHub's 403 for a feature the plan lacks on a private repo."""
+    message = str(exc).lower()
+    return exc.status == 403 and "upgrade to github" in message and "enable this feature" in message
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -83,36 +131,39 @@ def _status(data: dict[str, Any], name: str) -> str | None:
     return entry.get("status") if isinstance(entry, dict) else None
 
 
-def _read_protection(ctx: Context, repo: str, branch: str) -> tuple[str, Any]:
+def _failed(exc: GHError, private: bool) -> tuple[str, Any]:
+    if exc.status == 404:
+        return ABSENT, None
+    if private and _plan_limited(exc):
+        return UNAVAILABLE, None
+    return UNREAD, _describe(exc)
+
+
+def _read_protection(ctx: Context, repo: str, branch: str, private: bool) -> tuple[str, Any]:
+    """(state, payload). The payload of UNREAD is why."""
     try:
         return PRESENT, ctx.gh.repo_get(repo, f"branches/{quote(branch, safe='')}/protection")
     except GHError as exc:
-        if exc.status == 404:
-            return ABSENT, None
-        if exc.status == 403:
-            return UNAVAILABLE, None
-        raise
+        return _failed(exc, private)
 
 
-def _read_rules(ctx: Context, repo: str, branch: str) -> tuple[str, list[Any]]:
+def _read_rules(ctx: Context, repo: str, branch: str, private: bool) -> tuple[str, Any]:
     try:
         rules = ctx.gh.repo_paged(repo, f"rules/branches/{quote(branch, safe='')}")
     except GHError as exc:
-        if exc.status == 404:
-            return ABSENT, []
-        if exc.status == 403:
-            return UNAVAILABLE, []
-        raise
+        return _failed(exc, private)
     rules = [rule for rule in rules if isinstance(rule, dict)]
     return (PRESENT if rules else ABSENT), rules
 
 
-def _requires_checks(protection: Any, rules: list[Any]) -> bool:
+def _requires_checks(protection: Any, rules: Any) -> bool:
     if isinstance(protection, dict):
         required = protection.get("required_status_checks")
         if isinstance(required, dict) and (required.get("contexts") or required.get("checks")):
             return True
-    return any(rule.get("type") == "required_status_checks" for rule in rules)
+    return isinstance(rules, list) and any(
+        rule.get("type") == "required_status_checks" for rule in rules
+    )
 
 
 def _has_workflows(ctx: Context, repo: str) -> bool:
@@ -137,35 +188,63 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
         findings.append(Finding(NAME, name, key, severity, title, detail, evidence, url))
 
     # -- branch protection ---------------------------------------------------
-    protection_state, protection = _read_protection(ctx, name, branch)
-    rules_state, rules = _read_rules(ctx, name, branch)
+    protection_state, protection = _read_protection(ctx, name, branch, not public)
+    rules_state, rules = _read_rules(ctx, name, branch, not public)
     states = {"protection": protection_state, "rules": rules_state}
+    unread = "; ".join(
+        f"{what}: {why}"
+        for what, state, why in (
+            ("branch protection", protection_state, protection),
+            ("rules", rules_state, rules),
+        )
+        if state == UNREAD
+    )
+
+    def branch_unread(why: str, checks: tuple[str, ...]) -> None:
+        for check in checks:
+            _error(ctx, name, f"could not tell `{check}` for {branch}: {why}", check)
 
     if PRESENT in states.values():
-        if not _requires_checks(protection, rules) and _has_workflows(ctx, name):
-            add(
-                "no-required-status-checks",
-                "low",
-                "Default branch is protected but no status check is required",
-                "The repo has workflows, yet nothing has to pass before a change "
-                f"lands on the default branch ({branch}).",
-                {"branch": branch, **states},
-                f"{base}/settings/branches",
-            )
-    elif UNAVAILABLE in states.values():
-        if public:
-            ctx.error(NAME, name, f"branch protection on {branch} is not readable with this token")
+        if _requires_checks(
+            protection if protection_state == PRESENT else None,
+            rules if rules_state == PRESENT else None,
+        ):
+            pass  # settled by what was read, whatever the other call did
+        elif unread:
+            # The half that was not read might be the one requiring checks.
+            branch_unread(unread, ("no-required-status-checks",))
         else:
-            add(
-                "branch-protection-unavailable",
-                "info",
-                "Branch protection is not available on this private repo",
-                "GitHub refused to show branch protection, which on a private repo "
-                "usually means the plan does not include it. Nothing is claimed "
-                "about whether the default branch is protected.",
-                {"branch": branch, "visibility": visibility, **states},
-                f"{base}/settings/branches",
-            )
+            try:
+                has_workflows = _has_workflows(ctx, name)
+            except GHError as exc:
+                has_workflows = False
+                branch_unread(
+                    f".github/workflows could not be listed: {_describe(exc)}",
+                    ("no-required-status-checks",),
+                )
+            if has_workflows:
+                add(
+                    "no-required-status-checks",
+                    "low",
+                    "Default branch is protected but no status check is required",
+                    "The repo has workflows, yet nothing has to pass before a change "
+                    f"lands on the default branch ({branch}).",
+                    {"branch": branch, **states},
+                    f"{base}/settings/branches",
+                )
+    elif unread:
+        branch_unread(unread, _BRANCH_CHECKS)
+    elif UNAVAILABLE in states.values():
+        add(
+            "branch-protection-unavailable",
+            "info",
+            "Branch protection is not available on this private repo",
+            "GitHub answered that the plan does not include branch protection for "
+            "private repos. Nothing is claimed about whether the default branch is "
+            "protected.",
+            {"branch": branch, "visibility": visibility, **states},
+            f"{base}/settings/branches",
+        )
     else:
         days = int(ctx.threshold("settings_active_days", DEFAULT_ACTIVE_DAYS))
         pushed = _parse_time(data.get("pushed_at") or repo.pushed_at)
@@ -223,22 +302,6 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
                 f"{base}/settings/security_analysis",
             )
 
-    # -- vulnerability alerts ------------------------------------------------
-    try:
-        ctx.gh.repo_get(name, "vulnerability-alerts")
-    except GHError as exc:
-        if exc.status == 404:
-            add(
-                "vulnerability-alerts-off",
-                "low",
-                "Dependabot vulnerability alerts are off",
-                "GitHub will not report known-vulnerable dependencies for this repo.",
-                {"visibility": visibility},
-                f"{base}/settings/security_analysis",
-            )
-        elif exc.status != 403:
-            raise
-
     # -- open secret scanning alerts -----------------------------------------
     try:
         alerts = ctx.gh.repo_paged(
@@ -248,9 +311,17 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             limit=ALERT_PAGE_LIMIT,
         )
     except GHError as exc:
-        if exc.status not in (403, 404):
-            raise
         alerts = []
+        disabled = exc.status == 404 or (
+            exc.status == 403 and "secret scanning is disabled" in str(exc).lower()
+        )
+        if not disabled:
+            _error(
+                ctx,
+                name,
+                f"secret scanning alerts could not be read: {_describe(exc)}",
+                "secret-scanning-alerts",
+            )
     if alerts:
         count = len(alerts)
         capped = count >= ALERT_PAGE_LIMIT

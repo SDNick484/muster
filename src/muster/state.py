@@ -4,24 +4,35 @@ Standard library only. The database lives at `state_dir/state.db`, in WAL
 mode, and carries a schema version in `PRAGMA user_version` so later versions
 can migrate it in place.
 
-Tables (schema version 1):
+Tables (schema version 2):
 
-    runs          one row per recorded Facts, unique on generated_at
+    runs          one row per recorded Facts, unique on generated_at, with a
+                  digest of those Facts and whether a brief was delivered
     findings      one row per finding id ever seen, holding the latest copy,
-                  whether it is open or resolved, when the current episode was
-                  first seen, and how many separate episodes there have been
+                  whether it is open, resolved, or departed (its repo left the
+                  fleet), when the current episode was first seen, and how
+                  many separate episodes there have been
     run_findings  the Diff of each run: (run, finding, status) plus the copy
                   and first-seen time as of that run, so a Diff can be rebuilt
                   without Facts
     spend         the model spend ledger, timestamps normalized to UTC
 
-Runs are expected to be recorded in time order. Recording the same
-`generated_at` twice returns the stored Diff and changes nothing.
+Runs must be recorded in time order: a run earlier than the latest stored one
+is refused. Recording the same Facts twice returns the stored Diff and changes
+nothing; different Facts under an already recorded `generated_at` are refused.
+
+A run is recorded before its brief exists, so a run carries a `briefed` flag:
+`record_run(facts, briefed=False)` followed by `mark_briefed` once the brief
+is on disk. When the latest run was never
+briefed (the process died in between), the next run reports against the last
+briefed one instead: what the lost run called new is new again, and what it
+resolved is listed again, so no news is dropped.
 """
 
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import sqlite3
 from collections.abc import Collection, Iterable
@@ -32,7 +43,7 @@ from typing import Any
 
 from muster.models import CollectorError, Facts, Finding, severity_rank
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # How many runs keep their per-finding diff rows. Older runs keep their
 # summary row in `runs`; the findings table is never pruned.
@@ -90,9 +101,57 @@ CREATE TABLE spend (
 CREATE INDEX spend_at ON spend (at);
 """
 
+# Version 2: a facts digest and a briefed flag on runs (runs recorded before
+# this are presumed briefed), and the 'departed' status. SQLite cannot alter a
+# CHECK constraint, so the two tables that carry one are rebuilt.
+_SCHEMA_V2 = """
+ALTER TABLE runs ADD COLUMN digest TEXT;
+ALTER TABLE runs ADD COLUMN briefed INTEGER NOT NULL DEFAULT 0;
+UPDATE runs SET briefed = 1;
+
+CREATE TABLE findings_v2 (
+    id               TEXT PRIMARY KEY,
+    collector        TEXT NOT NULL,
+    repo             TEXT NOT NULL,
+    key              TEXT NOT NULL,
+    severity         TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    detail           TEXT NOT NULL DEFAULT '',
+    evidence         TEXT NOT NULL DEFAULT '{}',
+    url              TEXT,
+    status           TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'departed')),
+    first_seen       TEXT NOT NULL,
+    first_ever_seen  TEXT NOT NULL,
+    last_seen        TEXT NOT NULL,
+    resolved_at      TEXT,
+    occurrences      INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO findings_v2 SELECT id, collector, repo, key, severity, title, detail, evidence,
+    url, status, first_seen, first_ever_seen, last_seen, resolved_at, occurrences FROM findings;
+DROP TABLE findings;
+ALTER TABLE findings_v2 RENAME TO findings;
+CREATE INDEX findings_status ON findings (status);
+
+CREATE TABLE run_findings_v2 (
+    run_id      INTEGER NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+    finding_id  TEXT NOT NULL,
+    status      TEXT NOT NULL
+                CHECK (status IN ('new', 'persisting', 'resolved', 'unread', 'departed')),
+    first_seen  TEXT NOT NULL,
+    snapshot    TEXT NOT NULL,
+    PRIMARY KEY (run_id, finding_id)
+);
+INSERT INTO run_findings_v2 SELECT run_id, finding_id, status, first_seen, snapshot
+    FROM run_findings;
+DROP TABLE run_findings;
+ALTER TABLE run_findings_v2 RENAME TO run_findings;
+"""
+
 # One entry per schema version, applied in order starting after the version
 # the file already has.
-_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1,)
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1, _SCHEMA_V2)
+
+_DIFF_GROUPS = ("new", "persisting", "resolved", "unread", "departed")
 
 
 class StateError(Exception):
@@ -111,6 +170,9 @@ class Diff:
     # True for the first run ever recorded: everything is "new" only because
     # there was nothing to compare against.
     baseline: bool = False
+    # closed because their repo is no longer in the fleet (aged out, renamed,
+    # archived, excluded). Not fixes, so never in `resolved`.
+    departed: list[Finding] = field(default_factory=list)
 
 
 @dataclass
@@ -126,6 +188,7 @@ class SpendSummary:
 def resolution(
     collector: str,
     repo: str,
+    key: str,
     *,
     collectors_run: Collection[str],
     errors: Iterable[CollectorError],
@@ -133,17 +196,23 @@ def resolution(
 ) -> str:
     """Decide the fate of an open finding that this run did not report.
 
-    Returns "resolved" or "unread". A finding is resolved only if this run
-    could have seen it and did not. A repo that left the fleet takes its
-    findings with it, whatever the collectors did.
+    Returns "departed", "unread", or "resolved".
+
+    - departed: the repo is no longer in the fleet. Its findings are closed
+      whatever the collectors did, but nothing was fixed.
+    - unread: this run could not have seen the finding. Its collector did not
+      run, or a CollectorError covers it: one with no `check` covers every
+      finding of that collector for its repo (all repos when repo is None);
+      one with a `check` covers only keys equal to the check or starting with
+      it followed by "-", ":", or "/".
+    - resolved: this run could have seen it and did not.
     """
     if repo not in repos:
-        return "resolved"
+        return "departed"
     if collector not in collectors_run:
         return "unread"
-    for error in errors:
-        if error.collector == collector and (error.repo is None or error.repo == repo):
-            return "unread"
+    if any(error.covers(collector, repo, key) for error in errors):
+        return "unread"
     return "resolved"
 
 
@@ -170,6 +239,19 @@ def _normalize_time(text: str) -> str:
     return _as_utc(datetime.fromisoformat(text)).isoformat(timespec="seconds")
 
 
+def _when(text: str) -> datetime:
+    try:
+        return _as_utc(datetime.fromisoformat(text))
+    except ValueError as exc:
+        raise StateError(f"generated_at is not an ISO 8601 time: {text!r}") from exc
+
+
+def facts_digest(facts: Facts) -> str:
+    """Identifies the content of one run, to tell a retry from a collision."""
+    text = json.dumps(facts.to_dict(), sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def _sort_key(finding: Finding) -> tuple[int, str, str, str]:
     return (-severity_rank(finding.severity), finding.repo, finding.collector, finding.key)
 
@@ -178,6 +260,20 @@ def _snapshot(finding: Finding) -> str:
     data = finding.to_dict()
     data.pop("id", None)
     return json.dumps(data, sort_keys=True, default=str)
+
+
+def _group_of(finding: Finding) -> tuple[str, str, str]:
+    return (finding.collector, finding.repo, str(finding.evidence.get("group") or ""))
+
+
+def _advisory_ids(finding: Finding) -> set[str]:
+    """Every id a grouped finding is known by; empty when it has no group."""
+    evidence = finding.evidence
+    if not evidence.get("group"):
+        return set()
+    aliases = evidence.get("aliases")
+    ids = {evidence.get("advisory"), *(aliases if isinstance(aliases, list) else [])}
+    return {str(i) for i in ids if i}
 
 
 def _finding_from_row(row: sqlite3.Row) -> Finding:
@@ -223,17 +319,29 @@ class State:
 
     # -- runs ---------------------------------------------------------------
 
-    def record_run(self, facts: Facts) -> Diff:
+    def record_run(self, facts: Facts, *, briefed: bool = True) -> Diff:
+        """Record one run and return its Diff.
+
+        Pass briefed=False when the brief is still to be produced, and call
+        mark_briefed once it is on disk. Until then the run counts as unread
+        by the human: see the module docstring.
+        """
         db = self._db
         db.execute("BEGIN IMMEDIATE")
         try:
             existing = db.execute(
-                "SELECT id FROM runs WHERE generated_at = ?", (facts.generated_at,)
+                "SELECT id, digest FROM runs WHERE generated_at = ?", (facts.generated_at,)
             ).fetchone()
             if existing is not None:
                 db.execute("ROLLBACK")
+                # Rows from schema version 1 have no digest to compare.
+                if existing["digest"] not in (None, facts_digest(facts)):
+                    raise StateError(
+                        f"a different run is already recorded for {facts.generated_at};"
+                        " refusing to brief these facts against that run's diff"
+                    )
                 return self._load_diff(existing["id"])
-            diff = self._record(facts)
+            diff = self._record(facts, briefed)
             db.execute("COMMIT")
             return diff
         except BaseException:
@@ -241,10 +349,18 @@ class State:
                 db.execute("ROLLBACK")
             raise
 
-    def _record(self, facts: Facts) -> Diff:
+    def _record(self, facts: Facts, briefed: bool) -> Diff:
         db = self._db
         at = facts.generated_at
-        baseline = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is None
+        latest = db.execute(
+            "SELECT id, generated_at, briefed FROM runs ORDER BY generated_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        baseline = latest is None
+        if latest is not None and _when(at) < _when(latest["generated_at"]):
+            raise StateError(
+                f"this run ({at}) is earlier than the latest recorded run"
+                f" ({latest['generated_at']}); runs must be recorded in time order"
+            )
         known = {row["id"]: row for row in db.execute("SELECT * FROM findings")}
         diff = Diff(baseline=baseline)
 
@@ -270,6 +386,17 @@ class State:
                 )
                 diff.new.append(finding)
                 diff.first_seen[finding_id] = at
+            elif row["status"] == "departed":
+                # Its repo is back in the fleet. Nothing was fixed in between,
+                # so this is the same episode with its original age, but it is
+                # news to a reader who was told it had left.
+                db.execute(
+                    "UPDATE findings SET severity = ?, title = ?, detail = ?, evidence = ?,"
+                    " url = ?, last_seen = ?, status = 'open', resolved_at = NULL WHERE id = ?",
+                    (*copy, at, finding_id),
+                )
+                diff.new.append(finding)
+                diff.first_seen[finding_id] = row["first_seen"]
             elif row["status"] == "open":
                 db.execute(
                     "UPDATE findings SET severity = ?, title = ?, detail = ?, evidence = ?,"
@@ -298,44 +425,47 @@ class State:
             fate = resolution(
                 stored.collector,
                 stored.repo,
+                stored.key,
                 collectors_run=facts.collectors_run,
                 errors=facts.errors,
                 repos=repo_names,
             )
-            if fate == "resolved":
-                db.execute(
-                    "UPDATE findings SET status = 'resolved', resolved_at = ? WHERE id = ?",
-                    (at, finding_id),
-                )
-                diff.resolved.append(stored)
-            else:
+            if fate == "unread":
                 diff.unread.append(stored)
+            else:
+                db.execute(
+                    "UPDATE findings SET status = ?, resolved_at = ? WHERE id = ?",
+                    (fate, at, finding_id),
+                )
+                (diff.resolved if fate == "resolved" else diff.departed).append(stored)
             diff.first_seen[finding_id] = row["first_seen"]
 
-        for group in (diff.new, diff.persisting, diff.resolved, diff.unread):
-            group.sort(key=_sort_key)
+        self._continue_renamed(diff)
+
+        if latest is not None and not latest["briefed"]:
+            self._carry_unbriefed(diff, self._load_diff(latest["id"]), set(current))
+
+        for name in _DIFF_GROUPS:
+            getattr(diff, name).sort(key=_sort_key)
 
         run_id = db.execute(
             "INSERT INTO runs (generated_at, owner, baseline, collectors_run, repo_count,"
-            " error_count) VALUES (?, ?, ?, ?, ?, ?)",
+            " error_count, digest, briefed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 at,
                 facts.owner,
-                int(baseline),
+                int(diff.baseline),
                 json.dumps(list(facts.collectors_run)),
                 len(facts.repos),
                 len(facts.errors),
+                facts_digest(facts),
+                int(briefed),
             ),
         ).lastrowid
         rows = [
-            (run_id, finding.id, status, diff.first_seen[finding.id], _snapshot(finding))
-            for status, group in (
-                ("new", diff.new),
-                ("persisting", diff.persisting),
-                ("resolved", diff.resolved),
-                ("unread", diff.unread),
-            )
-            for finding in group
+            (run_id, finding.id, name, diff.first_seen[finding.id], _snapshot(finding))
+            for name in _DIFF_GROUPS
+            for finding in getattr(diff, name)
         ]
         db.executemany(
             "INSERT INTO run_findings (run_id, finding_id, status, first_seen, snapshot)"
@@ -349,15 +479,80 @@ class State:
         )
         return diff
 
+    def _continue_renamed(self, diff: Diff) -> None:
+        """Treat a finding that only changed its key as the same finding.
+
+        An advisory is keyed by its canonical id, and that id can change when
+        a database adds an alias (a CVE gains a GHSA id). The same night then
+        shows one finding resolved and one new for the same package. When a
+        new and a resolved finding share collector, repo, and
+        `evidence["group"]`, and their id sets (`advisory` plus `aliases`)
+        overlap, the new one continues the old: it keeps the age and is
+        reported as neither new nor resolved.
+        """
+        db = self._db
+        candidates: dict[tuple[str, str, str], list[Finding]] = {}
+        for old in diff.resolved:
+            if _advisory_ids(old):
+                candidates.setdefault(_group_of(old), []).append(old)
+        for fresh in list(diff.new):
+            ids = _advisory_ids(fresh)
+            pool = candidates.get(_group_of(fresh), []) if ids else []
+            old = next((c for c in pool if ids & _advisory_ids(c)), None)
+            if old is None:
+                continue
+            pool.remove(old)
+            was = db.execute(
+                "SELECT first_seen, first_ever_seen, occurrences FROM findings WHERE id = ?",
+                (old.id,),
+            ).fetchone()
+            now = db.execute(
+                "SELECT first_ever_seen FROM findings WHERE id = ?", (fresh.id,)
+            ).fetchone()
+            db.execute(
+                "UPDATE findings SET first_seen = ?, first_ever_seen = ?, occurrences = ?"
+                " WHERE id = ?",
+                (
+                    was["first_seen"],
+                    min(was["first_ever_seen"], now["first_ever_seen"]),
+                    was["occurrences"],
+                    fresh.id,
+                ),
+            )
+            db.execute("DELETE FROM findings WHERE id = ?", (old.id,))
+            diff.new.remove(fresh)
+            diff.resolved.remove(old)
+            diff.persisting.append(fresh)
+            diff.first_seen[fresh.id] = was["first_seen"]
+            del diff.first_seen[old.id]
+
+    @staticmethod
+    def _carry_unbriefed(diff: Diff, lost: Diff, current: set[str]) -> None:
+        """Fold in the Diff of a run whose brief was never delivered.
+
+        `diff` was computed against that run; the reader last saw the run
+        before it. So what the lost run called new and is still here is new,
+        what it called new and is gone already was never news, and what it
+        closed is still to be announced unless it has come back.
+        """
+        unannounced = {finding.id for finding in lost.new}
+        diff.new += [f for f in diff.persisting if f.id in unannounced]
+        diff.persisting = [f for f in diff.persisting if f.id not in unannounced]
+        diff.resolved = [f for f in diff.resolved if f.id not in unannounced]
+        diff.departed = [f for f in diff.departed if f.id not in unannounced]
+        for name in ("resolved", "departed"):
+            for finding in getattr(lost, name):
+                if finding.id not in current and finding.id not in diff.first_seen:
+                    getattr(diff, name).append(finding)
+                    diff.first_seen[finding.id] = lost.first_seen[finding.id]
+        listed = {f.id for name in _DIFF_GROUPS for f in getattr(diff, name)}
+        diff.first_seen = {k: v for k, v in diff.first_seen.items() if k in listed}
+        diff.baseline = diff.baseline or lost.baseline
+
     def _load_diff(self, run_id: int) -> Diff:
         run = self._db.execute("SELECT baseline FROM runs WHERE id = ?", (run_id,)).fetchone()
         diff = Diff(baseline=bool(run["baseline"]))
-        groups = {
-            "new": diff.new,
-            "persisting": diff.persisting,
-            "resolved": diff.resolved,
-            "unread": diff.unread,
-        }
+        groups = {name: getattr(diff, name) for name in _DIFF_GROUPS}
         for row in self._db.execute(
             "SELECT finding_id, status, first_seen, snapshot FROM run_findings WHERE run_id = ?",
             (run_id,),
@@ -376,6 +571,19 @@ class State:
         if row is None:
             return None
         return self._load_diff(row["id"])
+
+    def latest_run(self) -> dict[str, Any] | None:
+        """{"generated_at", "briefed"} of the most recent run, or None."""
+        row = self._db.execute(
+            "SELECT generated_at, briefed FROM runs ORDER BY generated_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return {"generated_at": row["generated_at"], "briefed": bool(row["briefed"])}
+
+    def mark_briefed(self, generated_at: str) -> None:
+        """The brief for this run is on disk; later runs may count it as read."""
+        self._db.execute("UPDATE runs SET briefed = 1 WHERE generated_at = ?", (generated_at,))
 
     def history(self, finding_id: str) -> dict[str, Any] | None:
         """Lifetime facts about one finding id, or None if it was never seen.

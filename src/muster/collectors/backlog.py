@@ -4,15 +4,21 @@ Per repo it reads the open pull requests and the open issues (two API calls),
 then looks at check runs, and reviews when the checks are green, for a capped
 number of pull requests. It emits:
 
-  ready:pr-<number>   low     A non-draft PR whose checks are all green, with
-                              no requested reviewer and no outstanding
-                              "changes requested" review. It is only waiting
-                              for someone to press merge. Medium once it has
-                              been green for more than
-                              `backlog_ready_medium_days`.
-  stale:pr-<number>   low     A PR (draft or not) opened more than
-                              `backlog_stale_pr_days` ago that is not ready
-                              to merge.
+  pr-<number>         low     One finding per pull request, whatever its
+                              state, so a PR whose checks flip does not turn
+                              into one resolved finding and one new one.
+                              `evidence.state` says which of two it is:
+                                ready  A non-draft PR whose checks are all
+                                       green, with no requested reviewer and
+                                       no outstanding "changes requested"
+                                       review. It is only waiting for someone
+                                       to press merge. Medium once it has
+                                       been green for more than
+                                       `backlog_ready_medium_days`.
+                                stale  A PR (draft or not) opened more than
+                                       `backlog_stale_pr_days` ago that is
+                                       not known to be ready.
+                              The title and severity follow the state.
   dependabot-prs      low     One rollup per repo for all open Dependabot
                               PRs, once the oldest has been open for
                               `backlog_dependabot_grace_days` (a PR opened
@@ -24,20 +30,37 @@ number of pull requests. It emits:
   prompt-issues       info    How many open issues have a title starting with
                               "Prompt:" (planned work queued for an agent).
 
-The PR number is the identity of a PR, so it belongs in the key. Ages,
-counts, SHAs, and check results live in evidence and detail.
+The PR number is the identity of a PR, so it is the key. Ages, counts, SHAs,
+states, and check results live in evidence and detail.
 
 Rules:
-  - A PR gets at most one finding: ready wins over stale.
+  - A PR gets at most one finding: ready wins over stale. A young PR that is
+    not ready gets none.
   - Dependabot PRs never get their own finding and cost no extra API calls.
   - Only non-draft PRs with no requested reviewers have their checks read,
     oldest first, at most `backlog_max_prs_checked` per repo. A PR with no
     check runs at all is never called ready.
   - "Green since" is when the last check run on the head commit completed.
   - The issues API also returns pull requests; those are filtered out.
-  - 403, 404, and 410 (issues turned off) mean "not available": no finding
-    and no error for that part. Rate limiting and everything else is reported
-    through ctx.error for that repo, and the other repos carry on.
+
+What could not be read is said, never passed off as an empty backlog:
+  - 404 and 410 ("Issues are disabled for this repo") on the pull request or
+    issue list mean "not available": no finding and no error for that part.
+    No 403 wording is treated that way, because none could be confirmed
+    against the real API; every 403 (rate limits, "Resource not accessible by
+    personal access token") and every other failure is a ctx.error.
+  - Each error names the check it covers, so the rest of the repo still
+    reports and resolves:
+      pull request list unreadable   check="pr" (every pr-<number> key) and
+                                     check="dependabot-prs"
+      issue list unreadable          check="prompt-issues"
+      a PR's check runs or reviews   check="pr-<number>". The PR is not called
+      unreadable (any failure,       ready. If it is old enough it is still
+      404 included)                  emitted as stale, saying so.
+      a PR past the inspection cap   emitted as stale when old enough (its
+                                     evidence says checks were not inspected);
+                                     otherwise check="pr-<number>", since
+                                     whether it is ready is simply not known.
 
 Thresholds (ctx.threshold):
   backlog_stale_pr_days            30  Age at which an open PR is stale.
@@ -85,11 +108,22 @@ def _days(now: datetime, then: datetime | None) -> int | None:
 
 
 def _unavailable(exc: GHError) -> bool:
-    if exc.status in (404, 410):
-        return True
-    if exc.status == 403:
-        return "rate limit" not in str(exc).lower()
-    return False
+    """Only 404 and 410 say "not there". A 403 says "could not read",
+    whatever its wording, and is never taken for an empty list."""
+    return exc.status in (404, 410)
+
+
+def _describe(exc: GHError) -> str:
+    if exc.status and f"HTTP {exc.status}" not in str(exc):
+        return f"{exc} (HTTP {exc.status})"
+    return str(exc)
+
+
+def _error(ctx: Context, repo: str, message: str, check: str) -> None:
+    try:
+        ctx.error(NAME, repo, message, check=check)
+    except TypeError:  # a Context from before errors could name a check
+        ctx.error(NAME, repo, message)
 
 
 def _items(data: Any, field: str | None = None) -> list[dict[str, Any]]:
@@ -110,19 +144,15 @@ def _short(text: Any, limit: int = 100) -> str:
 
 
 def _checks(ctx: Context, repo: Repo, sha: str) -> dict[str, Any]:
-    """Summarize the check runs on one commit.
+    """Summarize the check runs on one commit. Raises GHError when they
+    cannot be read.
 
-    state: green, failing, pending, none, or unknown (could not be read).
+    state: green, failing, pending, or none.
     """
-    try:
-        runs = _items(
-            ctx.gh.repo_get(repo.name, f"commits/{sha}/check-runs", {"per_page": _PAGE}),
-            "check_runs",
-        )
-    except GHError as exc:
-        if _unavailable(exc):
-            return {"state": "unknown", "total": 0}
-        raise
+    runs = _items(
+        ctx.gh.repo_get(repo.name, f"commits/{sha}/check-runs", {"per_page": _PAGE}),
+        "check_runs",
+    )
     if not runs:
         return {"state": "none", "total": 0}
     pending = [r for r in runs if r.get("status") != "completed"]
@@ -148,13 +178,9 @@ def _checks(ctx: Context, repo: Repo, sha: str) -> dict[str, Any]:
 
 
 def _changes_requested(ctx: Context, repo: Repo, number: int) -> bool:
-    """True when some reviewer's latest verdict is "changes requested"."""
-    try:
-        reviews = _items(ctx.gh.repo_get(repo.name, f"pulls/{number}/reviews", {"per_page": _PAGE}))
-    except GHError as exc:
-        if _unavailable(exc):
-            return False
-        raise
+    """True when some reviewer's latest verdict is "changes requested".
+    Raises GHError when the reviews cannot be read."""
+    reviews = _items(ctx.gh.repo_get(repo.name, f"pulls/{number}/reviews", {"per_page": _PAGE}))
     latest: dict[str, str] = {}
     for review in sorted(reviews, key=lambda r: str(r.get("submitted_at") or "")):
         state = review.get("state")
@@ -233,13 +259,36 @@ def _pr_findings(ctx: Context, repo: Repo, pulls: list[dict[str, Any]]) -> list[
         }
 
         ready = False
-        if not draft and not waiting_on_review and _SHA.match(sha) and checked < max_checked:
+        unread = ""  # why this PR's readiness could not be read
+        inspectable = not draft and not waiting_on_review and bool(_SHA.match(sha))
+        if inspectable and checked < max_checked:
             checked += 1
-            checks = _checks(ctx, repo, sha)
+            try:
+                checks = _checks(ctx, repo, sha)
+            except GHError as exc:
+                checks = {"state": "unknown", "total": 0}
+                unread = f"its check runs could not be read: {_describe(exc)}"
             evidence["checks"] = checks
             if checks["state"] == "green":
-                ready = not _changes_requested(ctx, repo, number)
-                evidence["changes_requested"] = not ready
+                try:
+                    ready = not _changes_requested(ctx, repo, number)
+                except GHError as exc:
+                    unread = f"its reviews could not be read: {_describe(exc)}"
+                else:
+                    evidence["changes_requested"] = not ready
+        elif inspectable:
+            evidence["checks"] = {"state": "not_inspected", "total": 0}
+            unread = (
+                f"its checks were not inspected: only the {max_checked} oldest candidate PRs "
+                "are (backlog_max_prs_checked)"
+            )
+
+        stale = not ready and age is not None and age > stale_days
+        if unread and (not stale or evidence["checks"]["state"] != "not_inspected"):
+            # Not known to be ready or not. Without this a `ready` finding
+            # from the night before would resolve. An uninspected PR that is
+            # emitted as stale anyway already says so itself.
+            _error(ctx, repo.name, f"PR #{number}: {unread}", f"pr-{number}")
 
         if ready:
             green_since = _parse(evidence["checks"].get("green_since")) or created
@@ -247,11 +296,12 @@ def _pr_findings(ctx: Context, repo: Repo, pulls: list[dict[str, Any]]) -> list[
                 green_since = created
             waiting = _days(now, green_since) or 0
             evidence["waiting_days"] = waiting
+            evidence["state"] = "ready"
             findings.append(
                 Finding(
                     collector=NAME,
                     repo=repo.name,
-                    key=f"ready:pr-{number}",
+                    key=f"pr-{number}",
                     severity="medium" if waiting > ready_medium else "low",
                     title=f"PR #{number} is green and only waiting for a merge",
                     detail=(
@@ -262,22 +312,29 @@ def _pr_findings(ctx: Context, repo: Repo, pulls: list[dict[str, Any]]) -> list[
                     url=pr.get("html_url"),
                 )
             )
-        elif age is not None and age > stale_days:
+        elif stale:
             state = (evidence.get("checks") or {}).get("state")
             why = "It is a draft. " if draft else ""
             if state == "failing":
                 why += "Its checks are failing. "
             elif state == "pending":
                 why += "Its checks have not finished. "
+            elif state == "unknown":
+                why += "Its checks could not be read. "
+            elif state == "not_inspected":
+                why += "Its checks were not looked at, so it may be ready to merge. "
             elif waiting_on_review:
                 why += "It is waiting on a requested review. "
             elif evidence.get("changes_requested"):
                 why += "A reviewer requested changes. "
+            elif unread:
+                why += "Its reviews could not be read. "
+            evidence["state"] = "stale"
             findings.append(
                 Finding(
                     collector=NAME,
                     repo=repo.name,
-                    key=f"stale:pr-{number}",
+                    key=f"pr-{number}",
                     severity="low",
                     title=f"PR #{number} has been open for more than {stale_days} days",
                     detail=f'"{title}" was opened {age} days ago. {why}Finish it or close it.',
@@ -337,9 +394,10 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             )
         )
     except GHError as exc:
-        if not _unavailable(exc):
-            raise
         pulls = []
+        if not _unavailable(exc):
+            for check in ("pr", "dependabot-prs"):
+                _error(ctx, repo.name, f"could not read pull requests: {_describe(exc)}", check)
     findings.extend(_pr_findings(ctx, repo, pulls))
 
     try:
@@ -351,9 +409,9 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             )
         )
     except GHError as exc:
-        if not _unavailable(exc):
-            raise
         issues = []
+        if not _unavailable(exc):
+            _error(ctx, repo.name, f"could not read issues: {_describe(exc)}", "prompt-issues")
     findings.extend(_prompt_finding(ctx, repo, issues))
     return findings
 

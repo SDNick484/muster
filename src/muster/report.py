@@ -12,10 +12,17 @@ links, raw HTML, autolinks, and @mentions, because the brief may be pasted
 into a GitHub issue or a job summary.
 
 Layout, top to bottom: headline and summary, a count strip, "Do first",
-new, resolved, still open, could not check, the fleet table, proposed issues,
-and spend. Empty sections are left out. On the first recorded run everything
-is new by definition, so the findings are shown once as a baseline instead of
-as a wall of "new".
+new, resolved, left the fleet, still open, could not check, the fleet table,
+proposed issues, and spend. Empty sections are left out. On the first recorded
+run everything is new by definition, so the findings are shown once as a
+baseline instead of as a wall of "new".
+
+Counting. Every number on the brief counts units of work, not raw findings
+(see muster.models.units): findings of one collector in one repo that share
+`evidence["group"]` are one row and count once, at the severity of the worst
+member. So forty advisories against one package read as one line that says
+"40 advisories", and the strip, the section headings, the severity headings,
+and the fleet table all move by one when that package is upgraded.
 """
 
 from __future__ import annotations
@@ -30,7 +37,16 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from muster.config import ALL_COLLECTORS
-from muster.models import SEVERITIES, Facts, Finding, severity_rank
+from muster.models import (
+    SEVERITIES,
+    Facts,
+    Finding,
+    severity_rank,
+    unit_severity,
+    unit_title,
+    unit_where,
+    units,
+)
 
 if TYPE_CHECKING:
     from muster.state import Diff, SpendSummary
@@ -43,6 +59,8 @@ COLLAPSE_AT = 4
 MAX_REFS = 8
 # In Markdown, an item citing more findings than this lists them unlinked.
 MD_LINKED_REFS = 4
+TIMES = "\u00d7"  # multiplication sign, as in "home (vulns x8)"
+ADVISORY_CHARS = 110
 DETAIL_CHARS = 240
 TITLE_CHARS = 200
 SEP = " \u00b7 "  # middle dot
@@ -191,18 +209,44 @@ def _plural(count: int, word: str, plural: str | None = None) -> str:
 
 @dataclass(frozen=True)
 class _Row:
-    """One line in a findings list: a single finding, or a fleet-wide group."""
+    """One line in a findings list.
+
+    kind "single": one finding. "repos": the same finding in several repos,
+    `findings` sorted by repo. "package": several findings of one group in
+    one repo (one package's advisories), `findings` worst first.
+    """
 
     severity: str
     collector: str
     title: str
     detail: str
     age: str
-    findings: tuple[Finding, ...]  # sorted by repo; more than one means collapsed
+    findings: tuple[Finding, ...]
+    kind: str = "single"
 
     @property
     def collapsed(self) -> bool:
-        return len(self.findings) > 1
+        return self.kind == "repos"
+
+    @property
+    def units(self) -> int:
+        """How much this row adds to a count: a package group counts once."""
+        return len(self.findings) if self.kind == "repos" else 1
+
+
+def _count(findings: Iterable[Finding]) -> int:
+    return len(units(findings))
+
+
+def _member_label(finding: Finding) -> str:
+    """What one member of a package group is called: its advisory id."""
+    label = finding.evidence.get("advisory") if isinstance(finding.evidence, dict) else None
+    return _clean(label or finding.key.rsplit("/", 1)[-1])
+
+
+def _member_summary(finding: Finding) -> str:
+    summary = finding.evidence.get("summary") if isinstance(finding.evidence, dict) else None
+    return _short(_clean(summary or finding.title), ADVISORY_CHARS)
 
 
 def _common_title(titles: list[str]) -> str | None:
@@ -238,12 +282,33 @@ def _build_rows(
     *,
     detail_for_all: bool,
 ) -> list[tuple[str, list[_Row]]]:
-    """Group findings by severity (worst first), collapsing fleet-wide ones."""
-    buckets: dict[tuple[str, str, str], list[Finding]] = {}
-    for finding in findings:
-        buckets.setdefault((finding.severity, finding.collector, finding.key), []).append(finding)
+    """Group findings by severity (worst first).
 
+    One group's findings in one repo become a single "package" row; what is
+    left collapses across repos when enough of them share a finding.
+    """
     by_severity: dict[str, list[tuple[tuple, _Row]]] = {}
+    buckets: dict[tuple[str, str, str], list[Finding]] = {}
+    for unit in units(findings):
+        if len(unit) == 1:
+            finding = unit[0]
+            key = (finding.severity, finding.collector, finding.key)
+            buckets.setdefault(key, []).append(finding)
+            continue
+        members = sorted(unit, key=lambda f: (-severity_rank(f.severity), f.key))
+        severity = unit_severity(members)
+        title = _short(_clean(unit_title(members)), TITLE_CHARS)
+        row = _Row(
+            severity=severity,
+            collector=members[0].collector,
+            title=title,
+            detail=_short(_clean(unit_where(members)), DETAIL_CHARS),
+            age=_age_label(mode, [_age_days(first_seen.get(f.id), now) for f in members]),
+            findings=tuple(members),
+            kind="package",
+        )
+        order = (1, 0, members[0].repo, members[0].collector, title)
+        by_severity.setdefault(severity, []).append((order, row))
 
     def add(severity: str, collector: str, members: list[Finding], shared: str = "") -> None:
         members = sorted(members, key=lambda f: (f.repo, f.key))
@@ -265,6 +330,7 @@ def _build_rows(
             detail=detail,
             age=_age_label(mode, ages),
             findings=tuple(members),
+            kind="repos" if many else "single",
         )
         order = (0 if many else 1, -len(members) if many else 0, members[0].repo, collector, title)
         by_severity.setdefault(severity, []).append((order, row))
@@ -275,9 +341,19 @@ def _build_rows(
             shared = _common_title([_clean(f.title) for f in members])
         if shared:
             add(severity, collector, members, shared)
-        else:
-            for member in members:
-                add(severity, collector, [member])
+            continue
+        # The titles do not line up as a whole ("No Dependabot config" beside
+        # "Dependabot config does not cover pip"), but the repos that share
+        # one exact title still read better as one row.
+        by_title: dict[str, list[Finding]] = {}
+        for member in members:
+            by_title.setdefault(_clean(member.title), []).append(member)
+        for title, same in by_title.items():
+            if len({f.repo for f in same}) >= COLLAPSE_AT:
+                add(severity, collector, same, title)
+            else:
+                for member in same:
+                    add(severity, collector, [member])
 
     return [
         (severity, [row for _, row in sorted(by_severity[severity], key=lambda pair: pair[0])])
@@ -297,7 +373,10 @@ class _FleetRow:
 
 @dataclass(frozen=True)
 class _Unchecked:
-    errors: list[tuple[str, str | None, str]]  # collector, repo, message
+    # (collector, repos, check, message): one entry per distinct failure, with
+    # the repos it hit; repos is None for a fleet-wide error.
+    errors: list[tuple[str, list[str] | None, str | None, str]]
+    error_count: int  # one per collector and repo that failed
     not_run: list[str]  # known collectors that did not run at all
     fleet_wide: list[str]  # collectors unread for every repo (not run, or errored whole)
     unread: list[tuple[str, list[_Row]]]
@@ -305,7 +384,7 @@ class _Unchecked:
 
     @property
     def total(self) -> int:
-        return len(self.errors) + len(self.not_run) + self.unread_count
+        return self.error_count + len(self.not_run) + self.unread_count
 
 
 @dataclass(frozen=True)
@@ -324,6 +403,9 @@ class _View:
     n_new: int
     n_resolved: int
     n_persisting: int
+    departed: list[tuple[str, int, str]]  # repo, units closed, worst severity
+    n_departed: int
+    grouped: bool  # some row stands for several findings of one package
     unchecked: _Unchecked
     collectors: list[str]
     fleet: list[_FleetRow]
@@ -349,14 +431,16 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
     first_seen = diff.first_seen
 
     by_id: dict[str, Finding] = {}
-    for group in (diff.resolved, diff.unread, diff.persisting, diff.new, facts.findings):
+    gone = list(getattr(diff, "departed", None) or [])
+    for group in (gone, diff.resolved, diff.unread, diff.persisting, diff.new, facts.findings):
         for finding in group:
             by_id[finding.id] = finding
 
     # Everything open right now: what this run saw plus what it could not re-check.
     seen_ids = {f.id for f in facts.findings}
     open_now = list(facts.findings) + [f for f in diff.unread if f.id not in seen_ids]
-    severity_counts = Counter(f.severity for f in open_now)
+    open_units = units(open_now)
+    severity_counts = Counter(unit_severity(unit) for unit in open_units)
     open_by_severity = [(s, severity_counts[s]) for s in _WORST_FIRST if severity_counts[s]]
 
     known = list(ALL_COLLECTORS)
@@ -367,16 +451,27 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
     not_run = [c for c in collectors if c not in facts.collectors_run]
     whole = {err.collector for err in facts.errors if err.repo is None}
     fleet_wide = [c for c in collectors if c in whole or c in not_run]
+    # The same failure in forty repos is one line naming the repos.
+    same: dict[tuple[str, str, str, bool], list[str]] = {}
+    for err in facts.errors:
+        key = (err.collector, getattr(err, "check", None) or "", _clean(err.message), err.repo is None)
+        same.setdefault(key, [])
+        if err.repo is not None:
+            same[key].append(err.repo)
     errors = sorted(
-        ((err.collector, err.repo, _clean(err.message)) for err in facts.errors),
-        key=lambda item: (item[0], item[1] or "", item[2]),
+        (
+            (collector, None if whole_fleet else sorted(set(names)), check or None, message)
+            for (collector, check, message, whole_fleet), names in same.items()
+        ),
+        key=lambda item: (item[0], item[1] or [], item[2] or "", item[3]),
     )
     unchecked = _Unchecked(
         errors=errors,
+        error_count=len(facts.errors),
         not_run=not_run,
         fleet_wide=fleet_wide,
         unread=_build_rows(diff.unread, first_seen, now, "open", detail_for_all=False),
-        unread_count=len(diff.unread),
+        unread_count=_count(diff.unread),
     )
 
     repo_errors: dict[str, set[str]] = {}
@@ -402,8 +497,9 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
             clean.append(name)
             continue
         worst = max((f.severity for f in found), key=severity_rank, default="")
-        counts = Counter(f.collector for f in found)
-        fleet.append(_FleetRow(name, worst, dict(counts), len(found), marks))
+        repo_units = units(found)
+        counts = Counter(unit[0].collector for unit in repo_units)
+        fleet.append(_FleetRow(name, worst, dict(counts), len(repo_units), marks))
     fleet.sort(
         key=lambda row: (-severity_rank(row.worst) if row.worst else 1, -row.total, row.repo)
     )
@@ -412,8 +508,17 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
     headline = _clean(brief.headline)
     if not headline:
         headline = (
-            f"{_plural(len(open_now), 'open finding')} across {_plural(len(per_repo), 'repo')}"
+            f"{_plural(len(open_units), 'open finding')} across {_plural(len(per_repo), 'repo')}"
         )
+
+    by_repo: dict[str, list[Finding]] = {}
+    for finding in gone:
+        by_repo.setdefault(finding.repo, []).append(finding)
+    departed = [
+        (repo, _count(found), max((f.severity for f in found), key=severity_rank))
+        for repo, found in sorted(by_repo.items())
+    ]
+    shown = (diff.new, diff.resolved, diff.persisting, diff.unread)
 
     return _View(
         owner=_clean(facts.owner),
@@ -433,9 +538,12 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
         ),
         resolved=_build_rows(diff.resolved, first_seen, now, "resolved", detail_for_all=False),
         persisting=_build_rows(diff.persisting, first_seen, now, "open", detail_for_all=False),
-        n_new=len(diff.new),
-        n_resolved=len(diff.resolved),
-        n_persisting=len(diff.persisting),
+        n_new=_count(diff.new),
+        n_resolved=_count(diff.resolved),
+        n_persisting=_count(diff.persisting),
+        departed=departed,
+        n_departed=sum(count for _, count, _ in departed),
+        grouped=any(len(unit) > 1 for group in shown for unit in units(group)),
         unchecked=unchecked,
         collectors=collectors,
         fleet=fleet,
@@ -455,8 +563,27 @@ def _strip(view: _View) -> list[tuple[str, int, str]]:
             ("resolved", view.n_resolved, "resolved"),
             ("still open", view.n_persisting, "open"),
         ]
+    if view.n_departed:
+        tiles.append(("left the fleet", view.n_departed, "departed"))
     tiles.append(("could not check", view.unchecked.total, "unchecked"))
     return tiles
+
+
+_GROUP_NOTE = "Several advisories against one package in one repo count once, at the worst severity."
+_DEPARTED_NOTE = (
+    "Closed without being fixed: these repos are no longer checked (archived, renamed,"
+    " excluded, or untouched for longer than the cutoff)."
+)
+
+
+def _departed_line(repo: str, count: int, worst: str) -> tuple[str, str, str]:
+    """A departed repo's line as (text before the name, the name, text after)."""
+    were = "was" if count == 1 else "were"
+    return (
+        f"{_plural(count, 'finding')} in ",
+        repo,
+        f" {were} closed because the repo is no longer checked (worst: {worst}).",
+    )
 
 
 def _open_line(view: _View) -> str:
@@ -475,17 +602,31 @@ def _money(amount: float) -> str:
 def _spend_lines(brief: Brief, spend: SpendSummary) -> tuple[list[str], str | None, int | None]:
     """Plain-text spend lines, an optional warning, and percent of budget used."""
     lines: list[str] = []
-    if brief.mode == "deterministic":
-        lines.append("This run: no model was used. The brief is deterministic and cost nothing.")
-    else:
-        parts = [_money(brief.cost_usd) if brief.cost_usd is not None else "cost not reported"]
+    deterministic = brief.mode == "deterministic"
+    unknown = bool(getattr(brief, "cost_unknown", False))
+    # Cost first: a failed agent attempt is paid for even though the brief
+    # that came out of the run is the deterministic one.
+    if brief.cost_usd or unknown or not deterministic:
+        if brief.cost_usd is not None and not unknown:
+            parts = [_money(brief.cost_usd)]
+        elif unknown:
+            parts = ["cost unknown (the agent session ended before reporting it)"]
+        else:
+            parts = ["cost not reported"]
         if brief.model:
             parts.append(_clean(brief.model))
         if brief.turns:
             parts.append(_plural(brief.turns, "turn"))
         if brief.input_tokens or brief.output_tokens:
             parts.append(f"{brief.input_tokens:,} tokens in, {brief.output_tokens:,} out")
-        lines.append("This run: " + SEP.join(parts))
+        line = "This run: " + SEP.join(parts)
+        if deterministic:
+            line += ". The agent attempt failed, so the brief is deterministic."
+        if unknown:
+            line += " The totals below do not include this attempt."
+        lines.append(line)
+    else:
+        lines.append("This run: no model was used. The brief is deterministic and cost nothing.")
 
     budget = spend.monthly_budget_usd
     month = f"{_clean(spend.month)} to date: {_money(spend.month_to_date_usd)}"
@@ -505,15 +646,32 @@ def _spend_lines(brief: Brief, spend: SpendSummary) -> tuple[list[str], str | No
     return lines, warning, percent
 
 
-def _item_refs(item: object, by_id: dict[str, Finding]) -> tuple[list[Finding], int]:
-    found: list[Finding] = []
+def _item_refs(item: object, by_id: dict[str, Finding]) -> tuple[list[tuple[Finding, int]], int]:
+    """What an item cites, as (first finding, how many) per repo and
+    collector, in citation order, plus how many findings were left off."""
+    grouped: dict[tuple[str, str], list] = {}
     seen: set[str] = set()
     for finding_id in getattr(item, "finding_ids", None) or []:
         finding = by_id.get(finding_id)
         if finding is not None and finding.id not in seen:
             seen.add(finding.id)
-            found.append(finding)
-    return found[:MAX_REFS], max(0, len(found) - MAX_REFS)
+            entry = grouped.setdefault((finding.repo, finding.collector), [finding, 0])
+            entry[1] += 1
+    refs = [(finding, count) for finding, count in grouped.values()]
+    return refs[:MAX_REFS], sum(count for _, count in refs[MAX_REFS:])
+
+
+def _ref_text(ref: tuple[Finding, int], owner: str, escape, link, *, linked: bool = True) -> str:
+    """"home (ci)" linked to the finding, or "home (vulns x8)" linked to the repo."""
+    finding, count = ref
+    name = escape(finding.repo)
+    if count == 1:
+        target = finding.url
+        what = escape(finding.collector)
+    else:
+        target = _repo_url(owner, finding.repo)
+        what = f"{escape(finding.collector)} {TIMES}{count}"
+    return f"{link(name, target) if linked else name} ({what})"
 
 
 _BASELINE_NOTE = (
@@ -532,10 +690,24 @@ _UNREAD_NOTE = (
 
 def _md_rows(groups: list[tuple[str, list[_Row]]], out: list[str]) -> None:
     for severity, rows in groups:
-        out.append(f"**{severity.upper()}** ({sum(len(row.findings) for row in rows)})")
+        out.append(f"**{severity.upper()}** ({sum(row.units for row in rows)})")
         out.append("")
         for row in rows:
-            if row.collapsed:
+            if row.kind == "package":
+                finding = row.findings[0]
+                meta = [md(finding.repo), md(row.collector)]
+                if row.age:
+                    meta.append(row.age)
+                out.append(f"- {md(row.title)}{SEP}{SEP.join(meta)}")
+                if row.detail:
+                    out.append(f"  {md(row.detail)}")
+                by_level: dict[str, list[Finding]] = {}
+                for member in row.findings:
+                    by_level.setdefault(member.severity, []).append(member)
+                for level, members in by_level.items():
+                    links = ", ".join(_md_link(md(_member_label(m)), m.url) for m in members)
+                    out.append(f"  - {level} ({len(members)}): {links}")
+            elif row.collapsed:
                 meta = [f"**{len(row.findings)} repos**", md(row.collector)]
                 if row.age:
                     meta.append(row.age)
@@ -565,6 +737,8 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
     tail = f"{_open_line(view)} Generated {view.stamp}."
     if view.deterministic:
         tail += " Deterministic brief, no model used."
+    if view.grouped:
+        tail += f" {_GROUP_NOTE}"
     out += [tail, ""]
 
     if brief.items:
@@ -577,12 +751,10 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
                 out += ["", f"   **Next:** {md(item.action)}"]
             refs, more = _item_refs(item, view.by_id)
             if refs:
-                if len(refs) > MD_LINKED_REFS:
-                    links = ", ".join(f"{md(f.repo)} ({md(f.collector)})" for f in refs)
-                else:
-                    links = ", ".join(
-                        f"{_md_link(md(f.repo), f.url)} ({md(f.collector)})" for f in refs
-                    )
+                linked = len(refs) <= MD_LINKED_REFS
+                links = ", ".join(
+                    _ref_text(ref, view.owner, md, _md_link, linked=linked) for ref in refs
+                )
                 out += ["", f"   Findings: {links}" + (f", and {more} more" if more else "")]
             out.append("")
 
@@ -597,6 +769,13 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
         out += [f"## Resolved since last night ({view.n_resolved})", ""]
         _md_rows(view.resolved, out)
 
+    if view.departed:
+        out += [f"## Left the fleet ({view.n_departed})", "", _DEPARTED_NOTE, ""]
+        for repo, count, worst in view.departed:
+            before, name, after = _departed_line(repo, count, worst)
+            out.append(f"- {before}{md(name)}{after}")
+        out.append("")
+
     if view.persisting:
         out += [f"## Still open ({view.n_persisting})", ""]
         _md_rows(view.persisting, out)
@@ -609,9 +788,9 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
             out += [f"**Collectors not run this time:** {names}", ""]
         if unchecked.errors:
             out += ["**Errors**", ""]
-            for collector, repo, message in unchecked.errors:
-                where = md(repo) if repo is not None else "all repos"
-                out.append(f"- {md(collector)}{SEP}{where}: {md(message)}")
+            for collector, repos, check, message in unchecked.errors:
+                scope = f"{SEP}{md(check)} check only" if check else ""
+                out.append(f"- {md(collector)}{SEP}{_where(repos, md)}{scope}: {md(message)}")
             out.append("")
         if unchecked.unread:
             out += [f"**Unread findings ({unchecked.unread_count})**", "", _UNREAD_NOTE, ""]
@@ -661,6 +840,15 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
     while out and out[-1] == "":
         out.pop()
     return "\n".join(out) + "\n"
+
+
+def _where(repos: list[str] | None, escape) -> str:
+    """Which repos an error hit: "all repos", one name, or a count and names."""
+    if repos is None:
+        return "all repos"
+    if len(repos) == 1:
+        return escape(repos[0])
+    return f"{len(repos)} repos ({', '.join(escape(name) for name in repos)})"
 
 
 def _cell(row: _FleetRow, collector: str, fleet_wide: list[str]) -> str:
@@ -821,6 +1009,9 @@ summary{cursor:pointer}
 summary .meta{margin-left:.375rem}
 summary .n{color:var(--muted);font-size:.9375rem}
 .sev>summary{margin-top:.5rem}
+.what details{border:0;padding:0}
+.adv{margin:.375rem 0 .25rem;font-size:.875rem}
+.adv li{padding:.1875rem 0}
 pre{margin:.5rem 0 0;padding:.75rem;background:var(--bg);border:1px solid var(--line);
 border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;
 font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
@@ -887,7 +1078,7 @@ def _html_age(age: str) -> str:
 def _html_rows(groups: list[tuple[str, list[_Row]]], out: list[str], *, fold_info: bool) -> None:
     for severity, rows in groups:
         fold = fold_info and severity == "info"
-        count = f'<span class="n">{sum(len(row.findings) for row in rows)}</span>'
+        count = f'<span class="n">{sum(row.units for row in rows)}</span>'
         if fold:
             out.append(
                 f'<details class="sev sev-{severity}"><summary>{_badge(severity)} '
@@ -897,7 +1088,20 @@ def _html_rows(groups: list[tuple[str, list[_Row]]], out: list[str], *, fold_inf
             out.append(f'<div class="sev sev-{severity}"><h3>{_badge(severity)} {count}</h3>')
         out.append('<ul class="rows">')
         for row in rows:
-            if row.collapsed:
+            if row.kind == "package":
+                finding = row.findings[0]
+                members = "".join(
+                    f"<li>{_badge(m.severity)} {_html_link(e(_member_label(m)), m.url)} "
+                    f"{e(_member_summary(m))}</li>"
+                    for m in row.findings
+                )
+                detail = f'<p class="detail">{e(row.detail)}</p>' if row.detail else ""
+                what = (
+                    f'<div class="what"><details class="pkg"><summary>{e(row.title)}</summary>'
+                    f'<ul class="adv">{members}</ul></details>{detail}</div>'
+                )
+                meta = [e(finding.repo), e(row.collector), _html_age(row.age)]
+            elif row.collapsed:
                 repos = ", ".join(_html_link(e(f.repo), f.url) for f in row.findings)
                 what = f'<div class="what">{e(row.title)}<p class="repos">{repos}</p></div>'
                 meta = [f"<b>{len(row.findings)} repos</b>", e(row.collector), _html_age(row.age)]
@@ -917,6 +1121,7 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
     sections = {
         "new": bool(view.new),
         "resolved": bool(view.resolved),
+        "departed": bool(view.departed),
         "open": bool(view.persisting),
         "unchecked": bool(unchecked.total),
     }
@@ -959,7 +1164,8 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
         else:
             out.append(f"<li{warn}><div>{inner}</div></li>")
     out.append("</ul>")
-    out.append(f'<p class="note">{e(_open_line(view))}</p>')
+    counting = f" {_GROUP_NOTE}" if view.grouped else ""
+    out.append(f'<p class="note">{e(_open_line(view))}{counting}</p>')
     out.append("</header>")
 
     if brief.items:
@@ -975,9 +1181,7 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
                 out.append(f'<p class="next"><b>Next:</b> {e(item.action)}</p>')
             refs, more = _item_refs(item, view.by_id)
             if refs:
-                links = ", ".join(
-                    f"{_html_link(e(f.repo), f.url)} ({e(f.collector)})" for f in refs
-                )
+                links = ", ".join(_ref_text(ref, view.owner, e, _html_link) for ref in refs)
                 tail = f", and {more} more" if more else ""
                 out.append(f'<p class="refs">Findings: {links}{tail}</p>')
             out.append("</li>")
@@ -1005,6 +1209,17 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
         _html_rows(view.resolved, out, fold_info=False)
         out.append("</section>")
 
+    if view.departed:
+        out.append(
+            f'<section id="departed"><h2>Left the fleet <span class="n">{view.n_departed}</span>'
+            f'</h2><p class="note">{_DEPARTED_NOTE}</p><ul class="plain">'
+        )
+        for repo, count, worst in view.departed:
+            before, name, after = _departed_line(repo, count, worst)
+            link = _html_link(e(name), _repo_url(view.owner, name))
+            out.append(f"<li>{before}{link}{after}</li>")
+        out.append("</ul></section>")
+
     if view.persisting:
         out.append(
             f'<section id="open"><h2>Still open <span class="n">{view.n_persisting}</span></h2>'
@@ -1021,11 +1236,12 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
             names = ", ".join(e(name) for name in unchecked.not_run)
             out.append(f"<p><b>Collectors not run this time:</b> {names}</p>")
         if unchecked.errors:
-            out.append(f'<h3>Errors <span class="n">{len(unchecked.errors)}</span></h3>')
+            out.append(f'<h3>Errors <span class="n">{unchecked.error_count}</span></h3>')
             out.append('<ul class="plain">')
-            for collector, repo, message in unchecked.errors:
-                where = e(repo) if repo is not None else "all repos"
-                out.append(f"<li><b>{e(collector)}{SEP}{where}</b>: {e(message)}</li>")
+            for collector, repos, check, message in unchecked.errors:
+                scope = f"{SEP}{e(check)} check only" if check else ""
+                where = _where(repos, e)
+                out.append(f"<li><b>{e(collector)}{SEP}{where}{scope}</b>: {e(message)}</li>")
             out.append("</ul>")
         if unchecked.unread:
             out.append(

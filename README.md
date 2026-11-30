@@ -24,7 +24,7 @@ file      drafted "Prompt: ..." issues -> GitHub        only when you say --yes
 | `ci` | Default-branch workflows whose latest run failed and how long they have been red, flaky workflows, and scheduled workflows GitHub disabled for inactivity. |
 | `backlog` | Pull requests that are green and just waiting for a merge, stale pull requests, Dependabot pull requests piling up, and the open `Prompt:` issue queue. |
 | `deps` | Missing or incomplete Dependabot config, open Dependabot alerts, and alerts switched off. |
-| `vulns` | Pinned dependencies in `uv.lock`, `requirements*.txt`, `package-lock.json`, and `Cargo.lock`, checked against [OSV](https://osv.dev). Repos with nothing pinned are reported as not checked, never as clean. |
+| `vulns` | Pinned dependencies in `uv.lock`, `requirements*.txt`, `package-lock.json`, and `Cargo.lock`, checked against [OSV](https://osv.dev). One finding per advisory, shown and counted as one line per package. Repos with nothing pinned are reported as not checked, never as clean. |
 | `actions` | Third-party actions not pinned to a commit SHA, missing `permissions:`, `pull_request_target` with a checkout of the PR head, secrets or untrusted event text interpolated into `run:`, and README claims ("we run pip-audit in CI") that no workflow backs up. |
 | `settings` | Unprotected default branches, secret scanning and push protection off on public repos, open secret scanning alerts, and missing licenses. |
 
@@ -47,8 +47,9 @@ read the repos. The `agent` extra pulls in the Claude Agent SDK; without it
 ```sh
 muster run                 # collect, record, triage, write the brief
 muster run --no-agent      # same, no model
-muster run --only vulns --repo widget    # a partial look; does not touch history
-muster report              # re-render the last run
+muster run --only vulns --repo widget    # a partial look; see below
+muster collect             # facts only, to state/collect/facts.json
+muster report              # re-render the last full run
 muster file                # show the issues the agent drafted
 muster file --yes          # create them
 muster spend               # what the agent has cost this month
@@ -56,6 +57,34 @@ muster spend               # what the agent has cost this month
 
 Output lands in `state/` (configurable): `latest.md`, `latest.html`, dated
 copies under `briefs/`, `facts.json`, `brief.json`, and `state.db`.
+
+A run with `--only` or `--repo` is a partial look. It writes its own
+`facts.json`, `brief.json`, `latest.md`, `latest.html`, and a scratch
+`state.db` under `state/partial/`, and leaves the nightly files and history
+alone, so `muster report` and `muster file` always act on the last full run.
+The one thing it shares is the spend ledger.
+
+### What the brief counts
+
+A finding that could not be re-checked is never called resolved: it is listed
+under "Could not check" and stays open. A finding whose repo is no longer in
+the fleet (archived, renamed, excluded, or idle past `pushed_within_days`) is
+closed and listed under "Left the fleet", not under "Resolved". Several
+advisories against one package in one repo are one line and count once, at
+the worst severity, with the advisories listed underneath.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | The command could not do what was asked: nothing to render or file yet, `report` found a `facts.json` that is not the latest recorded run, `file --yes` could not create every issue, or the brief could not be rendered (`brief.json` is written; `muster report` renders it). |
+| 2 | The run could not start or be recorded, and nothing was: bad config, the repo list could not be read (timeout, server error, rate limit), `--repo` or `include` names a repo that is not in the fleet, the state database is locked by another run, or the clock went backwards. |
+| 3 | `muster run` wrote the brief, but it is incomplete: a collector failed for the whole fleet, or nothing could be read at all. Treat the brief as unknown, not as clean. |
+
+If a run dies after recording but before its brief is written, nothing is
+lost: the next `muster run` reports against the last run that did produce a
+brief, and `muster report` rebuilds the missing one.
 
 ## The agent
 
@@ -95,10 +124,14 @@ titles, CI logs, README text, file contents.
 ## Run it nightly
 
 `.github/workflows/nightly.yml` is a starting point: copy it into a private
-repo beside your `muster.yaml`, add a read-only fine-grained token and an API
-key as secrets, and the brief shows up as the job summary and an artifact each
-morning. Or run `muster run` from cron on any machine with `gh` and a Claude
-Code login.
+repo beside your `muster.yaml`, set the `MUSTER_SOURCE` variable to a pinned
+install source, add a read-only fine-grained token and an API key as secrets,
+and the brief shows up as the job summary and an artifact each morning. The
+comments at the top of the file list the token permissions and what each one
+is for. The first run needs the `bootstrap` input ticked: after that the job
+fails, instead of quietly starting over, if the history is not restored from
+the cache. It also fails on exit code 3, after publishing the brief. Or run
+`muster run` from cron on any machine with `gh` and a Claude Code login.
 
 ## Design
 

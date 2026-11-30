@@ -8,21 +8,40 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from muster import collectors
-from muster.config import Config
-from muster.gh import GH, GHError
+from muster.config import Config, ConfigError
+from muster.gh import GH, GHError, is_rate_limit
 from muster.models import Facts, Finding, Repo, severity_rank
 
 
 def discover_repos(gh: GH, config: Config, now: datetime) -> list[Repo]:
-    """List the owner's repos and apply the selection rules from config."""
-    raw = gh.get_paged(f"users/{gh.owner}/repos", {"type": "owner", "sort": "pushed"}, limit=1000)
+    """List the owner's repos and apply the selection rules from config.
+
+    Raises GHError when the listing cannot be trusted to be complete, and
+    ConfigError when `include` names a repo the listing does not offer. Both
+    stop the run: state closes the findings of any repo missing from the
+    fleet, so a short list must never be mistaken for the fleet.
+    """
+    try:
+        raw = gh.get_paged(
+            f"users/{gh.owner}/repos", {"type": "owner", "sort": "pushed"}, limit=1000
+        )
+    except GHError as exc:
+        raise GHError(f"could not list {gh.owner}'s repos: {exc}", exc.status) from exc
     if not any(r.get("private") for r in raw):
         # users/{owner}/repos never returns private repos. If the token
         # belongs to the owner, user/repos does.
         try:
             mine = gh.get_paged("user/repos", {"affiliation": "owner", "sort": "pushed"}, limit=1000)
-        except GHError:
-            mine = []  # a token that cannot list its own repos sees public ones only
+        except GHError as exc:
+            # A token that is not allowed to list its own repos sees public
+            # ones only, every night, which is a stable fleet. A timeout, a
+            # server error, or a rate limit is one bad night: failing the run
+            # beats dropping every private repo from the fleet.
+            if exc.status not in (401, 403, 404) or is_rate_limit(exc):
+                raise GHError(
+                    f"could not list private repos (user/repos): {exc}", exc.status
+                ) from exc
+            mine = []
         if mine and all(r["owner"]["login"].lower() == gh.owner.lower() for r in mine):
             raw = mine
 
@@ -54,6 +73,14 @@ def discover_repos(gh: GH, config: Config, now: datetime) -> list[Repo]:
                 language=item.get("language"),
                 pushed_at=pushed,
             )
+        )
+    missing = sorted(set(config.include) - {repo.name for repo in repos})
+    if missing:
+        limit = f", or not pushed in {config.pushed_within_days} days" if cutoff else ""
+        raise ConfigError(
+            f"not in the fleet: {', '.join(missing)}. Each is either not a repo of"
+            f" {gh.owner} that this token can see, or is filtered out (excluded, a fork,"
+            f" archived{limit})"
         )
     return sorted(repos, key=lambda r: r.name)
 
@@ -99,12 +126,6 @@ def run_collectors(
         kept = by_id.get(finding.id)
         if kept is None or severity_rank(finding.severity) > severity_rank(kept.severity):
             by_id[finding.id] = finding
-
-    # deps and settings both notice the Dependabot alerts switch being off.
-    # Keep the deps finding (it says what is lost) and drop the echo.
-    for finding in list(by_id.values()):
-        if finding.collector == "deps" and finding.key == "alerts-disabled":
-            by_id.pop(f"settings:{finding.repo}:vulnerability-alerts-off", None)
 
     return Facts(
         generated_at=now.isoformat(timespec="seconds"),

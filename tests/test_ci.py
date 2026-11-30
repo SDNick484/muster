@@ -176,13 +176,27 @@ def test_flaky_outside_window_is_ignored_and_many_events_are_medium():
     assert finding.severity == "medium"
 
 
-def test_red_workflow_absorbs_flaky_evidence():
-    sha = "e" * 40
-    runs = [run(3, 1, "failure"), run(2, 2, "failure", sha=sha), run(1, 3, "success", sha=sha)]
-    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], runs)), "widget")
-    (finding,) = ci.collect(ctx)
-    assert finding.key == "red:ci.yml"
-    assert finding.evidence["flaky"]["events"] == 1
+def test_flaky_finding_stays_while_the_workflow_is_red():
+    # It used to vanish (resolve) the night the workflow went red and come
+    # back as new once green, with the same evidence still in the window.
+    green = [run(2, 2, attempt=2), run(1, 3)]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], green)), "widget")
+    assert [f.key for f in ci.collect(ctx)] == ["flaky:ci.yml"]
+
+    red = [run(3, 1, "failure"), *green]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], red)), "widget")
+    by_key = {f.key: f for f in ci.collect(ctx)}
+    assert set(by_key) == {"red:ci.yml", "flaky:ci.yml"}
+    assert by_key["red:ci.yml"].evidence["flaky"]["events"] == 1
+    flaky = by_key["flaky:ci.yml"]
+    assert flaky.evidence["events"] == 1
+    assert "green now" not in flaky.detail
+    assert "failing now" in flaky.detail
+
+    # Once the evidence leaves the window, only red is left.
+    old = [run(3, 1, "failure"), run(2, 20, attempt=2), run(1, 30)]
+    ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], old)), "widget")
+    assert [f.key for f in ci.collect(ctx)] == ["red:ci.yml"]
 
 
 def test_disabled_for_inactivity_and_manually_disabled():
@@ -228,14 +242,126 @@ def test_quiet_workflow_outside_a_full_window_gets_its_own_lookup():
 def test_not_available_is_neither_a_finding_nor_an_error():
     table = {
         # widget: Actions API answers 404 (FakeGH default for unknown paths).
-        "repos/octo/gadget/actions/workflows": GHError("Resource not accessible", 403),
         "repos/octo/gizmo/actions/workflows": {"total_count": 0, "workflows": []},
         "repos/octo/doodad/actions/workflows": {"total_count": 1, "workflows": [CI_WF]},
         "repos/octo/doodad/actions/runs": {"total_count": 0, "workflow_runs": []},
     }
-    ctx = make_ctx(FakeGH(routes=table), "widget", "gadget", "gizmo", "doodad")
+    ctx = make_ctx(FakeGH(routes=table), "widget", "gizmo", "doodad")
     assert ci.collect(ctx) == []
     assert ctx.errors == []
+
+
+FORBIDDEN = (
+    "gh: Resource not accessible by personal access token (HTTP 403)",
+    "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+    "gh: You have triggered an abuse detection mechanism. Please wait. (HTTP 403)",
+    "gh: Forbidden (HTTP 403)",
+)
+
+
+def test_every_403_on_the_workflow_list_is_an_error_for_the_whole_repo():
+    # "Not accessible" used to count as "no Actions here", emit nothing, and
+    # let the next diff resolve every red finding.
+    for message in FORBIDDEN:
+        table = {"repos/octo/widget/actions/workflows": GHError(message, 403)}
+        ctx = make_ctx(FakeGH(routes=table), "widget")
+        assert ci.collect(ctx) == []
+        assert [(e.collector, e.repo, e.check) for e in ctx.errors] == [("ci", "widget", None)]
+        assert "403" in ctx.errors[0].message
+
+
+def test_unreadable_runs_leave_red_and_flaky_unread_but_keep_disabled():
+    nightly = {
+        "id": 12,
+        "name": "Nightly",
+        "path": ".github/workflows/nightly.yml",
+        "state": "disabled_inactivity",
+    }
+    for error in (*(GHError(m, 403) for m in FORBIDDEN), GHError("gh: Bad Gateway (HTTP 502)", 502)):
+        table = routes("widget", [CI_WF, nightly], [])
+        table["repos/octo/widget/actions/runs"] = error
+        ctx = make_ctx(FakeGH(routes=table), "widget")
+        assert [f.key for f in ci.collect(ctx)] == ["disabled:nightly.yml"]
+        assert sorted((e.repo, e.check) for e in ctx.errors) == [
+            ("widget", "flaky"),
+            ("widget", "red"),
+        ]
+
+
+def _quiet_fleet(count):
+    """One busy green workflow that fills the window, and `count` quiet red ones."""
+    quiet = [
+        {"id": 20 + n, "name": f"Q{n}", "path": f".github/workflows/q{n}.yml", "state": "active"}
+        for n in range(count)
+    ]
+    table = routes("widget", [CI_WF, *quiet], [run(3, 1), run(2, 2)])
+    for n in range(count):
+        table[f"repos/octo/widget/actions/workflows/{20 + n}/runs"] = {
+            "total_count": 1,
+            "workflow_runs": [run(100 + n, 40, "failure", workflow_id=20 + n)],
+        }
+    return table
+
+
+def test_every_quiet_workflow_outside_a_full_window_is_looked_up():
+    # Four used to be the cap; the fifth and sixth silently lost their red.
+    ctx = make_ctx(FakeGH(routes=_quiet_fleet(6)), "widget", thresholds={"ci_runs_window": 2})
+    assert sorted(f.key for f in ci.collect(ctx)) == [f"red:q{n}.yml" for n in range(6)]
+    assert ctx.errors == []
+
+
+def test_workflows_past_the_lookup_cap_are_unread_not_dropped():
+    gh = FakeGH(routes=_quiet_fleet(4))
+    ctx = make_ctx(gh, "widget", thresholds={"ci_runs_window": 2, "ci_max_extra_workflows": 2})
+    assert sorted(f.key for f in ci.collect(ctx)) == ["red:q0.yml", "red:q1.yml"]
+    assert len(gh.calls) == 4
+    assert sorted(e.check for e in ctx.errors) == [
+        "flaky:q2.yml",
+        "flaky:q3.yml",
+        "red:q2.yml",
+        "red:q3.yml",
+    ]
+    assert all(e.repo == "widget" for e in ctx.errors)
+
+
+def test_a_failed_lookup_of_one_quiet_workflow_is_unread_for_that_workflow_only():
+    table = _quiet_fleet(3)
+    table["repos/octo/widget/actions/workflows/21/runs"] = GHError(FORBIDDEN[1], 403)
+    del table["repos/octo/widget/actions/workflows/22/runs"]  # 404: deleted meanwhile
+    ctx = make_ctx(FakeGH(routes=table), "widget", thresholds={"ci_runs_window": 2})
+    assert [f.key for f in ci.collect(ctx)] == ["red:q0.yml"]
+    assert sorted(e.check for e in ctx.errors) == ["flaky:q1.yml", "red:q1.yml"]
+
+
+def test_workflow_with_only_undecided_runs_in_a_full_window_gets_a_lookup():
+    # A red workflow whose newest run is still going must not look clean just
+    # because its last verdict fell out of the window.
+    release = {"id": 14, "name": "Release", "path": ".github/workflows/release.yml",
+               "state": "active"}
+    window = [run(9, 0, None, workflow_id=14, status="in_progress"), run(3, 1)]
+    table = routes("widget", [CI_WF, release], window)
+    table["repos/octo/widget/actions/workflows/14/runs"] = {
+        "total_count": 2,
+        "workflow_runs": [window[0], run(1, 40, "failure", workflow_id=14)],
+    }
+    ctx = make_ctx(FakeGH(routes=table), "widget", thresholds={"ci_runs_window": 2})
+    (finding,) = ci.collect(ctx)
+    assert finding.key == "red:release.yml"
+    assert finding.evidence["run_id"] == 1
+
+
+def test_errors_still_land_on_a_context_without_the_check_argument():
+    class OldContext(Context):
+        def error(self, collector, repo, message):  # the signature before `check`
+            super().error(collector, repo, message)
+
+    table = routes("widget", [CI_WF], [])
+    table["repos/octo/widget/actions/runs"] = GHError(FORBIDDEN[0], 403)
+    ctx = OldContext(
+        gh=FakeGH(routes=table), config=Config(owner="octo"), repos=[Repo(name="widget")], now=NOW
+    )
+    assert ci.collect(ctx) == []
+    assert {(e.collector, e.repo) for e in ctx.errors} == {("ci", "widget")}
 
 
 def test_one_failing_repo_does_not_lose_the_other():
@@ -336,8 +462,8 @@ def test_red_evidence_run_id_is_the_failing_run_not_a_newer_undecided_one():
         run(2, 3, "success", sha=sha),
     ]
     ctx = make_ctx(FakeGH(routes=routes("widget", [CI_WF], runs)), "widget")
-    (finding,) = ci.collect(ctx)
-    assert finding.key == "red:ci.yml"
+    finding, flaky = sorted(ci.collect(ctx), key=lambda f: f.key, reverse=True)
+    assert (finding.key, flaky.key) == ("red:ci.yml", "flaky:ci.yml")
     assert finding.evidence["run_id"] == 4
     assert finding.evidence["html_url"] == "https://github.com/octo/widget/actions/runs/4"
     assert finding.evidence["conclusion"] == "failure"

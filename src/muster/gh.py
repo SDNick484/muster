@@ -11,15 +11,73 @@ import json
 import re
 import subprocess
 from typing import Any, Protocol
+from urllib.parse import parse_qsl, urlsplit
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
+_RATE_LIMIT_TAIL = re.compile(
+    r"(?<=rate limit exceeded)( for user ID \d+)?\. If you reach out.*", re.DOTALL
+)
+_NEXT_LINK = re.compile(r'<([^<>]+)>\s*;[^,]*\brel="next"')
 
 
 class GHError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _flatten(page: Any) -> list[Any]:
+    """One page of a list endpoint as a list, unwrapping the usual envelope."""
+    if isinstance(page, list):
+        return page
+    if isinstance(page, dict):
+        lists = [v for v in page.values() if isinstance(v, list)]
+        return lists[0] if len(lists) == 1 else [page]
+    return []
+
+
+def _split_response(out: str) -> tuple[str, str]:
+    """`gh api --include` output as (status line and headers, body)."""
+    for blank in ("\r\n\r\n", "\n\n"):
+        head, found, body = out.partition(blank)
+        if found:
+            return head, body
+    return out, ""
+
+
+def _next_page_params(head: str) -> str | None:
+    """The query string of the rel="next" link, if the headers carry one."""
+    for line in head.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip().lower() != "link":
+            continue
+        match = _NEXT_LINK.search(value)
+        if match:
+            return urlsplit(match.group(1)).query or None
+    return None
+
+
+def _tidy_error(line: str, status: int | None) -> str:
+    """GitHub's rate-limit message without its per-request tail.
+
+    The full text carries a user id, a request id, and a timestamp, which
+    make two hundred identical failures look like two hundred different ones.
+    """
+    match = _RATE_LIMIT_TAIL.search(line)
+    if not match:
+        return line
+    suffix = f" (HTTP {status})" if status else ""
+    return line[: match.start()].rstrip(". ") + suffix
+
+
+def is_rate_limit(exc: GHError) -> bool:
+    """Whether a failure is GitHub throttling rather than a real refusal.
+
+    Primary and secondary rate limits arrive as 403 or 429, so the status
+    alone cannot tell "slow down" from "this token may not read that".
+    """
+    return exc.status == 429 or (exc.status == 403 and "rate limit" in str(exc).lower())
 
 
 class GH(Protocol):
@@ -96,7 +154,7 @@ class GhCli:
             match = _HTTP_STATUS.search(proc.stderr)
             status = int(match.group(1)) if match else None
             first = proc.stderr.strip().splitlines()[0] if proc.stderr.strip() else "gh failed"
-            raise GHError(first[:300], status)
+            raise GHError(_tidy_error(first, status)[:300], status)
         return proc.stdout
 
     @staticmethod
@@ -126,26 +184,37 @@ class GhCli:
     def get_paged(
         self, path: str, params: dict[str, Any] | None = None, limit: int = 300
     ) -> list[Any]:
-        """Follow pagination. Flattens list pages and the common
-        {"total_count": n, "<things>": [...]} envelope. Stops at `limit`."""
+        """Up to `limit` items, fetching no more pages than that takes.
+
+        Flattens list pages and the common {"total_count": n, "<things>":
+        [...]} envelope. A limit of 100 or less is one request of exactly
+        that size. A larger one fetches a page at a time, following the
+        `Link: rel="next"` header (which works for endpoints that page by
+        number and for those that page by cursor), and stops at the limit or
+        at the last page.
+        """
+        if limit <= 0:
+            return []
         merged = dict(params or {})
+        api_path = self._check_api_path(path)
+        if limit <= 100:
+            merged["per_page"] = limit
+            out = self._run([api_path, *self._param_args(merged)])
+            return _flatten(json.loads(out) if out.strip() else [])[:limit]
         merged.setdefault("per_page", 100)
-        out = self._run(
-            [self._check_api_path(path), "--paginate", "--slurp", *self._param_args(merged)]
-        )
-        pages = json.loads(out) if out.strip() else []
         items: list[Any] = []
-        for page in pages:
-            if isinstance(page, list):
-                items.extend(page)
-            elif isinstance(page, dict):
-                lists = [v for v in page.values() if isinstance(v, list)]
-                if len(lists) == 1:
-                    items.extend(lists[0])
-                else:
-                    items.append(page)
-            if len(items) >= limit:
+        seen: set[str] = set()
+        while len(items) < limit:
+            out = self._run([api_path, "--include", *self._param_args(merged)])
+            head, body = _split_response(out)
+            items.extend(_flatten(json.loads(body) if body.strip() else []))
+            following = _next_page_params(head)
+            # Only the query of the next link is used, on the path already
+            # checked above, and never the same query twice.
+            if not following or following in seen:
                 break
+            seen.add(following)
+            merged = dict(parse_qsl(following, keep_blank_values=True))
         return items[:limit]
 
     def get_text(self, path: str, accept: str = "application/vnd.github.raw+json") -> str:

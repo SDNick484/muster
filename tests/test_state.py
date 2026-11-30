@@ -46,39 +46,72 @@ def ids(findings) -> list[str]:
 
 
 def test_resolution_seen_and_gone_is_resolved():
-    assert resolution("ci", "widget", collectors_run=ALL, errors=[], repos={"widget"}) == "resolved"
+    assert resolution("ci", "widget", "red:main", collectors_run=ALL, errors=[], repos={"widget"}) == "resolved"
 
 
 def test_resolution_collector_not_run_is_unread():
-    got = resolution("ci", "widget", collectors_run=["deps"], errors=[], repos={"widget"})
+    got = resolution("ci", "widget", "red:main", collectors_run=["deps"], errors=[], repos={"widget"})
     assert got == "unread"
 
 
 def test_resolution_fleet_wide_error_is_unread():
     errors = [CollectorError("ci", None, "crashed")]
-    assert resolution("ci", "widget", collectors_run=ALL, errors=errors, repos={"widget"}) == (
+    assert resolution("ci", "widget", "red:main", collectors_run=ALL, errors=errors, repos={"widget"}) == (
         "unread"
     )
 
 
 def test_resolution_error_for_same_repo_is_unread():
     errors = [CollectorError("ci", "widget", "403")]
-    assert resolution("ci", "widget", collectors_run=ALL, errors=errors, repos={"widget"}) == (
+    assert resolution("ci", "widget", "red:main", collectors_run=ALL, errors=errors, repos={"widget"}) == (
         "unread"
     )
 
 
 def test_resolution_error_for_other_repo_or_collector_does_not_block():
     errors = [CollectorError("ci", "gadget", "403"), CollectorError("deps", None, "crashed")]
-    got = resolution("ci", "widget", collectors_run=ALL, errors=errors, repos={"widget", "gadget"})
+    got = resolution("ci", "widget", "red:main", collectors_run=ALL, errors=errors, repos={"widget", "gadget"})
     assert got == "resolved"
 
 
-def test_resolution_repo_gone_is_resolved_even_if_unreadable():
+def test_resolution_repo_gone_is_departed_even_if_unreadable():
     errors = [CollectorError("ci", None, "crashed")]
-    assert resolution("ci", "widget", collectors_run=[], errors=errors, repos={"gadget"}) == (
-        "resolved"
-    )
+    got = resolution("ci", "widget", "red:main", collectors_run=[], errors=errors, repos={"gadget"})
+    assert got == "departed"
+
+
+def _fate(key, error):
+    return resolution("deps", "widget", key, collectors_run=ALL, errors=[error], repos={"widget"})
+
+
+@pytest.mark.parametrize(
+    "key", ["alerts", "alerts-disabled", "alerts:critical", "alerts/npm/left-pad"]
+)
+def test_resolution_scoped_error_shields_its_own_check(key):
+    assert _fate(key, CollectorError("deps", "widget", "403", check="alerts")) == "unread"
+    assert _fate(key, CollectorError("deps", None, "403", check="alerts")) == "unread"
+
+
+@pytest.mark.parametrize("key", ["dependabot-config", "alertsx", "alert", "x-alerts", "alerts.x"])
+def test_resolution_scoped_error_leaves_other_checks_resolvable(key):
+    assert _fate(key, CollectorError("deps", "widget", "403", check="alerts")) == "resolved"
+    assert _fate(key, CollectorError("deps", None, "403", check="alerts")) == "resolved"
+
+
+def test_resolution_scoped_error_for_other_repo_or_collector_does_not_shield():
+    assert _fate("alerts", CollectorError("deps", "gadget", "403", check="alerts")) == "resolved"
+    assert _fate("alerts", CollectorError("ci", "widget", "403", check="alerts")) == "resolved"
+
+
+def test_collector_error_check_round_trips_and_old_json_loads():
+    error = CollectorError("deps", "widget", "403", check="alerts")
+    run = facts(NIGHT1, errors=[error, CollectorError("ci", None, "boom")])
+    again = Facts.from_dict(run.to_dict())
+    assert again.errors == run.errors and again.errors[0].check == "alerts"
+    old = run.to_dict()
+    for entry in old["errors"]:
+        del entry["check"]
+    assert [e.check for e in Facts.from_dict(old).errors] == [None, None]
 
 
 # -- record_run ---------------------------------------------------------------
@@ -132,11 +165,179 @@ def test_error_for_another_repo_does_not_block_resolution(state):
     assert diff.unread == []
 
 
-def test_repo_dropped_from_fleet_resolves_its_findings(state):
+def test_scoped_error_keeps_only_its_check_unread(state):
+    alerts = finding(collector="deps", key="alerts-disabled")
+    config = finding(collector="deps", key="dependabot-config")
+    state.record_run(facts(NIGHT1, [alerts, config]))
+    errors = [CollectorError("deps", "widget", "timed out", check="alerts")]
+    diff = state.record_run(facts(NIGHT2, [], errors=errors))
+    assert ids(diff.unread) == ["deps:widget:alerts-disabled"]
+    assert ids(diff.resolved) == ["deps:widget:dependabot-config"]
+
+
+def test_repo_dropped_from_fleet_departs_and_is_not_a_fix(state):
+    state.record_run(facts(NIGHT1, [finding(), finding(repo="gadget")]))
+    diff = state.record_run(facts(NIGHT2, [finding(repo="gadget")], repos=["gadget"], collectors=[]))
+    assert ids(diff.departed) == ["ci:widget:red:main"]
+    assert diff.resolved == [] and diff.unread == []
+    assert diff.first_seen["ci:widget:red:main"] == NIGHT1
+    # Closed in the database: it does not linger as open or come back as unread.
+    assert state.history("ci:widget:red:main")["status"] == "departed"
+    assert state.last_diff() == diff
+    later = state.record_run(facts(NIGHT3, [finding(repo="gadget")], repos=["gadget"]))
+    assert later.departed == later.unread == later.resolved == []
+
+
+def test_departed_finding_that_returns_is_news_with_its_original_age(state):
     state.record_run(facts(NIGHT1, [finding()]))
-    diff = state.record_run(facts(NIGHT2, [], repos=["gadget"], collectors=[]))
-    assert ids(diff.resolved) == ["ci:widget:red:main"]
-    assert diff.unread == []
+    state.record_run(facts(NIGHT2, [], repos=["gadget"]))
+    diff = state.record_run(facts(NIGHT3, [finding()]))
+    assert ids(diff.new) == ["ci:widget:red:main"]
+    assert diff.first_seen["ci:widget:red:main"] == NIGHT1
+    history = state.history("ci:widget:red:main")
+    assert history["status"] == "open" and history["occurrences"] == 1
+    assert history["resolved_at"] is None
+
+
+def _advisory(key_id, aliases, group="PyPI/pillow", repo="widget"):
+    return finding(
+        collector="vulns",
+        repo=repo,
+        key=f"{group}/{key_id}",
+        evidence={"group": group, "advisory": key_id, "aliases": aliases},
+    )
+
+
+def test_an_advisory_whose_canonical_id_moved_is_the_same_finding(state):
+    state.record_run(facts(NIGHT1, [_advisory("CVE-2026-1", ["PYSEC-9"])]))
+    renamed = _advisory("GHSA-aaaa", ["CVE-2026-1", "PYSEC-9"])
+    diff = state.record_run(facts(NIGHT2, [renamed]))
+    assert diff.new == [] and diff.resolved == []
+    assert ids(diff.persisting) == ["vulns:widget:PyPI/pillow/GHSA-aaaa"]
+    assert diff.first_seen == {"vulns:widget:PyPI/pillow/GHSA-aaaa": NIGHT1}
+    assert state.last_diff() == diff
+    history = state.history("vulns:widget:PyPI/pillow/GHSA-aaaa")
+    assert (history["first_seen"], history["occurrences"]) == (NIGHT1, 1)
+    assert state.history("vulns:widget:PyPI/pillow/CVE-2026-1") is None
+    # And it stays quiet the night after.
+    diff = state.record_run(facts(NIGHT3, [renamed]))
+    assert diff.new == diff.resolved == [] and diff.first_seen[renamed.id] == NIGHT1
+
+
+def test_alias_continuation_needs_the_same_repo_group_and_a_shared_id(state):
+    old = _advisory("CVE-2026-1", [])
+    state.record_run(facts(NIGHT1, [old, _advisory("CVE-2026-2", [], repo="gadget")]))
+    unrelated = [
+        _advisory("GHSA-bbbb", ["CVE-2026-7"]),  # no shared id
+        _advisory("GHSA-cccc", ["CVE-2026-1"], group="PyPI/other"),  # another package
+        _advisory("GHSA-dddd", ["CVE-2026-2"]),  # shared id, but the old one is in gadget
+    ]
+    diff = state.record_run(facts(NIGHT2, unrelated))
+    assert len(diff.new) == 3 and len(diff.resolved) == 2 and diff.persisting == []
+
+
+def test_findings_without_a_group_are_never_joined(state):
+    state.record_run(facts(NIGHT1, [finding(key="a", evidence={"advisory": "X"})]))
+    diff = state.record_run(facts(NIGHT2, [finding(key="b", evidence={"advisory": "X"})]))
+    assert ids(diff.new) == ["ci:widget:b"] and ids(diff.resolved) == ["ci:widget:a"]
+
+
+# -- ordering and collisions --------------------------------------------------
+
+
+def test_a_run_earlier_than_the_latest_is_refused_and_changes_nothing(state):
+    state.record_run(facts(NIGHT2, [finding()]))
+    with pytest.raises(StateError, match="earlier than the latest"):
+        state.record_run(facts(NIGHT1, []))
+    assert state.history("ci:widget:red:main")["status"] == "open"
+    assert state.latest_run()["generated_at"] == NIGHT2
+
+
+def test_earlier_is_judged_as_a_time_not_as_a_string(state):
+    state.record_run(facts("2026-11-02T06:00:00+00:00", []))
+    # 05:30 UTC written with a +02:00 offset sorts later as text.
+    with pytest.raises(StateError):
+        state.record_run(facts("2026-11-02T07:30:00+02:00", []))
+
+
+def test_same_generated_at_with_different_facts_is_refused(state):
+    state.record_run(facts(NIGHT1, [finding()]))
+    with pytest.raises(StateError, match="different run is already recorded"):
+        state.record_run(facts(NIGHT1, [finding(key="red:other")]))
+    assert ids(state.last_diff().new) == ["ci:widget:red:main"]
+
+
+def test_a_second_writer_gets_database_is_locked(state, tmp_path):
+    other = sqlite3.connect(tmp_path / "state" / "state.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    state._db.execute("PRAGMA busy_timeout=50")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            state.record_run(facts(NIGHT1, [finding()]))
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+
+# -- a run whose brief was never delivered -------------------------------------
+
+
+def test_latest_run_and_mark_briefed(state):
+    assert state.latest_run() is None
+    state.record_run(facts(NIGHT1, []), briefed=False)
+    assert state.latest_run() == {"generated_at": NIGHT1, "briefed": False}
+    state.mark_briefed(NIGHT1)
+    assert state.latest_run() == {"generated_at": NIGHT1, "briefed": True}
+    state.record_run(facts(NIGHT2, []))
+    assert state.latest_run() == {"generated_at": NIGHT2, "briefed": True}
+
+
+def test_news_from_an_unbriefed_run_is_carried_into_the_next(state):
+    old = finding(key="red:old")
+    fixed = finding(collector="deps", key="no-config")
+    gone = finding(repo="gadget", key="red:gone")
+    state.record_run(facts(NIGHT1, [old, fixed, gone], repos=["widget", "gadget"]))
+    # Night 2 records and then dies before its brief is written.
+    fresh = finding(key="red:fresh")
+    blip = finding(key="red:blip")
+    lost = state.record_run(facts(NIGHT2, [old, fresh, blip], repos=["widget"]), briefed=False)
+    assert ids(lost.new) == ["ci:widget:red:blip", "ci:widget:red:fresh"]
+    # The retry sees the same world, minus one finding that came and went.
+    diff = state.record_run(facts(NIGHT3, [old, fresh], repos=["widget"]), briefed=False)
+    assert ids(diff.new) == ["ci:widget:red:fresh"]
+    assert diff.first_seen["ci:widget:red:fresh"] == NIGHT2
+    assert ids(diff.persisting) == ["ci:widget:red:old"]
+    assert ids(diff.resolved) == ["deps:widget:no-config"]
+    assert ids(diff.departed) == ["ci:gadget:red:gone"]
+    assert set(diff.first_seen) == {
+        "ci:widget:red:fresh",
+        "ci:widget:red:old",
+        "deps:widget:no-config",
+        "ci:gadget:red:gone",
+    }
+    assert state.last_diff() == diff
+    # Once briefed, the night after is ordinary again.
+    state.mark_briefed(NIGHT3)
+    diff = state.record_run(facts(NIGHT4, [old, fresh], repos=["widget"]))
+    assert diff.new == diff.resolved == diff.departed == []
+    assert ids(diff.persisting) == ["ci:widget:red:fresh", "ci:widget:red:old"]
+
+
+def test_an_unbriefed_resolution_that_came_back_is_new_not_resolved(state):
+    state.record_run(facts(NIGHT1, [finding()]))
+    state.record_run(facts(NIGHT2, []), briefed=False)
+    diff = state.record_run(facts(NIGHT3, [finding()]))
+    assert ids(diff.new) == ["ci:widget:red:main"] and diff.resolved == []
+
+
+def test_an_unbriefed_baseline_stays_a_baseline(state):
+    state.record_run(facts(NIGHT1, [finding(), finding(key="red:blip")]), briefed=False)
+    diff = state.record_run(facts(NIGHT2, [finding()]), briefed=False)
+    assert diff.baseline is True
+    assert ids(diff.new) == ["ci:widget:red:main"]
+    assert diff.persisting == diff.resolved == []
+    state.mark_briefed(NIGHT2)
+    assert state.record_run(facts(NIGHT3, [finding()])).baseline is False
 
 
 def test_resolved_finding_that_returns_is_new_with_history_kept(state):
@@ -250,6 +451,41 @@ def test_diff_lists_are_sorted_worst_first(state):
 def test_schema_version_and_wal(state, tmp_path):
     assert state._db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert state._db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_version_1_database_migrates_in_place(tmp_path):
+    from muster.state import _SCHEMA_V1
+
+    path = tmp_path / "state.db"
+    db = sqlite3.connect(path, isolation_level=None)
+    db.executescript(f"BEGIN;{_SCHEMA_V1}PRAGMA user_version = 1;COMMIT;")
+    db.execute("INSERT INTO runs (id, generated_at, owner) VALUES (1, ?, 'octo')", (NIGHT1,))
+    for key, status in (("red:main", "open"), ("red:fixed", "resolved")):
+        db.execute(
+            "INSERT INTO findings (id, collector, repo, key, severity, title, status,"
+            " first_seen, first_ever_seen, last_seen) VALUES (?, 'ci', 'widget', ?, 'high',"
+            " 't', ?, ?, ?, ?)",
+            (f"ci:widget:{key}", key, status, NIGHT1, NIGHT1, NIGHT1),
+        )
+    snapshot = '{"collector": "ci", "repo": "widget", "key": "red:main", "severity": "high",'
+    snapshot += ' "title": "t"}'
+    db.execute(
+        "INSERT INTO run_findings VALUES (1, 'ci:widget:red:main', 'new', ?, ?)", (NIGHT1, snapshot)
+    )
+    db.close()
+
+    state = State(path)
+    try:
+        assert state._db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        # Runs recorded before the flag existed are presumed briefed.
+        assert state.latest_run() == {"generated_at": NIGHT1, "briefed": True}
+        assert ids(state.last_diff().new) == ["ci:widget:red:main"]
+        # A run with no digest cannot be compared; re-recording returns its diff.
+        assert ids(state.record_run(facts(NIGHT1, [])).new) == ["ci:widget:red:main"]
+        diff = state.record_run(facts(NIGHT2, [], repos=["gadget"]))
+        assert ids(diff.departed) == ["ci:widget:red:main"]
+    finally:
+        state.close()
 
 
 def test_newer_schema_is_refused(tmp_path):

@@ -30,14 +30,20 @@ Findings
         (GHSA, CVE, PYSEC, RUSTSEC ids for the same issue) are collapsed
         into one finding; the canonical id is the first GHSA id, else CVE,
         else PYSEC, else RUSTSEC, else the smallest id, chosen from the
-        ids and their aliases so the key does not move when a database
-        catches up. Severity: the advisory's `database_specific.severity`
+        ids and their aliases so the key does not move on the night a
+        second database's record starts matching too. It can still move
+        when a database adds an alias of a preferred kind afterwards (a
+        GHSA id on a record that only had a CVE): a collector has no
+        memory, and no rule over a growing alias set stays put. Evidence
+        therefore carries every id (`advisory` plus `aliases`), so a
+        finding can be recognised under its new key. Severity: the advisory's `database_specific.severity`
         (LOW, MODERATE, HIGH, CRITICAL) when present, else a CVSS v3 base
         score computed from the vector (below 4 low, below 7 medium,
         below 9 high, else critical), else critical for a malicious
         package report (MAL id), else medium. Evidence says which rule
-        applied, the installed version(s), the fixed version(s) above the
-        installed one, the lockfile(s), whether the package is a direct
+        applied, the installed version(s), `group` ("<ecosystem>/<package>",
+        what a report collapses one package's advisories on without
+        parsing the key), the fixed version(s) above the installed one, the lockfile(s), whether the package is a direct
         or a transitive dependency when the lockfile can tell, and its
         scope: `dev` true (development-only), false (runtime), or null with
         `scope: unknown`. uv.lock: runtime means reachable from the root
@@ -60,18 +66,15 @@ Errors
     A lockfile that cannot be read or parsed is a ctx.error for that repo.
 
 Volume
-    A package with more than `vulns_rollup_over` advisories in one repo
-    (an image library two majors behind, say) gets a single finding keyed
-    `<ecosystem>/<package>/many` in place of the individual ones: counts by
-    severity, the version that picks up every fix, and every advisory in
-    evidence, worst first. The night a package crosses that line the
-    individual findings give way to the roll-up (and back if it drops).
+    A package many versions behind can have dozens of advisories. Each one
+    still gets its own finding, because swapping them for a roll-up past
+    some count would resolve every individual finding on the night the
+    count got worse. Presentation is the report's job: it collapses the
+    findings that share a repo and `evidence.group`.
+    `lowest_version_with_every_fix` is here for that.
 
 Thresholds (ctx.threshold):
     vulns_max_subdirs      3       one-level-down directories listed per repo
-    vulns_rollup_over      5       more advisories than this for one package
-                                   in one repo become one roll-up finding;
-                                   0 never rolls up
     vulns_dev_cap          "high"  findings for packages the lockfile shows
                                    to be development-only are capped at this
                                    severity, since critical is reserved for
@@ -93,7 +96,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
 import httpx
 
@@ -995,7 +997,6 @@ def _vuln_findings(
     details: dict[str, dict[str, Any] | None],
 ) -> list[Finding]:
     cap = str(ctx.threshold("vulns_dev_cap", "high") or "")
-    rollup_over = int(ctx.threshold("vulns_rollup_over", 5))
     findings: list[Finding] = []
     for (ecosystem, name), installed in sorted(scan.installed.items()):
         # advisory id -> the installed versions it affects
@@ -1015,6 +1016,7 @@ def _vuln_findings(
         common: dict[str, Any] = {
             "package": name,
             "ecosystem": ecosystem,
+            "group": f"{ecosystem}/{name}",
             "lockfiles": lockfiles,
             "dependency": relation,
             "dev": installed.dev,
@@ -1050,12 +1052,6 @@ def _vuln_findings(
                 record["severity_before_dev_cap"] = severity
                 record["severity"] = cap
             records.append(record)
-        if not records:
-            continue
-
-        if rollup_over > 0 and len(records) > rollup_over:
-            findings.append(_rollup_finding(scan.repo.name, common, where, records))
-            continue
         for record in records:
             canonical, fixed = record["advisory"], record["fixed"]
             detail = where
@@ -1083,62 +1079,6 @@ def _vuln_findings(
                 )
             )
     return findings
-
-
-def _rollup_finding(
-    repo: str, common: dict[str, Any], where: str, records: list[dict[str, Any]]
-) -> Finding:
-    """One finding for a package with more advisories than anyone will read
-    one by one. Every advisory stays listed in evidence, worst first."""
-    name, ecosystem = common["package"], common["ecosystem"]
-    records = sorted(records, key=lambda r: (-severity_rank(r["severity"]), r["advisory"]))
-    counts = {s: sum(1 for r in records if r["severity"] == s) for s in reversed(SEVERITIES)}
-    counts = {s: n for s, n in counts.items() if n}
-    installed = sorted(
-        {v for r in records for v in r["installed"]}, key=lambda v: (_version_tuple(v) or (), v)
-    )
-    breakdown = ", ".join(f"{n} {s}" for s, n in counts.items())
-
-    fix_lists = [r["fixed"] for r in records if r["fixed"]]
-    unfixed = len(records) - len(fix_lists)
-    clears_all = lowest_version_with_every_fix(fix_lists) if fix_lists else None
-    detail = where
-    if clears_all:
-        detail += f" The lowest version with every listed fix is {clears_all}."
-    elif fix_lists:
-        detail += " The fixes are spread over several versions, listed in evidence."
-    if unfixed:
-        detail += f" {unfixed} of the advisories list no fixed version."
-    worst = records[0]
-    detail += f" Worst: {worst['advisory']}, {_clip(worst['summary'], 120) or 'no summary'}."
-    return Finding(
-        collector=NAME,
-        repo=repo,
-        key=f"{ecosystem}/{name}/many",
-        severity=worst["severity"],
-        title=f"{name} {', '.join(installed)}: {len(records)} known vulnerabilities ({breakdown})",
-        detail=detail,
-        evidence={
-            **common,
-            "installed": installed,
-            "advisory_count": len(records),
-            "by_severity": counts,
-            "fixed_by_upgrading_to": clears_all,
-            "without_fix": unfixed,
-            "lowered_by_dev_cap": sum(1 for r in records if "severity_before_dev_cap" in r),
-            "advisories": [
-                {
-                    "id": r["advisory"],
-                    "severity": r["severity"],
-                    "summary": _clip(r["summary"], 100),
-                    "fixed": r["fixed"],
-                    "cves": [a for a in r["aliases"] if a.startswith("CVE-")],
-                }
-                for r in records[:60]
-            ],
-        },
-        url=f"https://osv.dev/list?q={quote(name, safe='')}&ecosystem={quote(ecosystem)}",
-    )
 
 
 def _unpinned_finding(ctx: Context, scan: RepoScan) -> Finding | None:

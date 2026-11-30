@@ -27,8 +27,19 @@ from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from muster.config import ALL_COLLECTORS
 from muster.gh import GHError, check_repo_path, check_segment
-from muster.models import SEVERITIES, Facts, Finding, severity_rank
+from muster.models import (
+    SEVERITIES,
+    Facts,
+    Finding,
+    severity_rank,
+    severity_tally,
+    unit_severity,
+    unit_title,
+    unit_where,
+    units,
+)
 
 if TYPE_CHECKING:
     from muster.config import Config
@@ -150,9 +161,16 @@ class Brief:
     input_tokens: int = 0
     output_tokens: int = 0
     turns: int = 0
+    # The run this brief describes (Facts.generated_at), stamped by the CLI so
+    # a brief is never rendered against another run's facts.
+    generated_at: str | None = None
+    # An agent session started and ended without reporting what it cost.
+    cost_unknown: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "generated_at": self.generated_at,
+            "cost_unknown": self.cost_unknown,
             "mode": self.mode,
             "headline": self.headline,
             "summary": self.summary,
@@ -181,6 +199,8 @@ class Brief:
             input_tokens=int(data.get("input_tokens") or 0),
             output_tokens=int(data.get("output_tokens") or 0),
             turns=int(data.get("turns") or 0),
+            generated_at=data.get("generated_at"),
+            cost_unknown=bool(data.get("cost_unknown")),
         )
 
 
@@ -214,11 +234,30 @@ def _cap(text: str, limit: int, keep: str = "head") -> str:
 
 
 def _severity_counts(findings: list[Finding]) -> str:
+    """'2 high, 5 low', counting units: one package's advisories in one repo
+    count once, at the worst severity, as they do everywhere on the brief."""
     counts: dict[str, int] = {}
-    for finding in findings:
-        counts[finding.severity] = counts.get(finding.severity, 0) + 1
+    for unit in units(findings):
+        severity = unit_severity(unit)
+        counts[severity] = counts.get(severity, 0) + 1
     parts = [f"{counts[s]} {s}" for s in reversed(SEVERITIES) if s in counts]
     return ", ".join(parts)
+
+
+def _count(findings: Any) -> int:
+    return len(units(findings))
+
+
+def group_id(unit: list[Finding]) -> str:
+    """The id that stands for every finding of one group in one repo, e.g.
+    "vulns:widget:PyPI/pillow/*". The agent may cite it in place of the
+    member ids."""
+    first = unit[0]
+    return f"{first.collector}:{first.repo}:{first.evidence['group']}/*"
+
+
+def _not_run(facts: Facts) -> list[str]:
+    return [name for name in ALL_COLLECTORS if name not in facts.collectors_run]
 
 
 def _worst(findings: list[Finding]) -> str:
@@ -239,12 +278,23 @@ def _error_notes(facts: Facts) -> list[str]:
                 f"The {collector} collector did not run to completion ({whole[0].message});"
                 " its findings are unread, not clear."
             )
-        partial = sorted({e.repo for e in errors if e.repo is not None})
-        if partial:
-            first = next(e for e in errors if e.repo is not None)
+        unscoped = [e for e in errors if e.repo is not None and e.check is None]
+        if unscoped:
+            partial = sorted({e.repo for e in unscoped})
             notes.append(
                 f"The {collector} collector could not read {_name_list(partial)}"
-                f" ({first.message}); nothing is known about {collector} there tonight."
+                f" ({unscoped[0].message}); nothing is known about {collector} there tonight."
+            )
+        by_check: dict[str, list[Any]] = {}
+        for error in errors:
+            if error.repo is not None and error.check is not None:
+                by_check.setdefault(error.check, []).append(error)
+        for check in sorted(by_check):
+            scoped = by_check[check]
+            notes.append(
+                f"The {collector} collector could not run its {check} check on"
+                f" {_name_list(sorted({e.repo for e in scoped}))} ({scoped[0].message});"
+                " its other checks there ran."
             )
     return notes
 
@@ -255,7 +305,7 @@ def _unread_note(diff: Diff) -> str | None:
         return None
     worst = _worst(unread)
     return (
-        f"{_plural(len(unread), 'known finding')} could not be re-checked this run"
+        f"{_plural(_count(unread), 'known finding')} could not be re-checked this run"
         f" (worst: {worst}). They are carried as unread, not counted as resolved."
     )
 
@@ -263,9 +313,10 @@ def _unread_note(diff: Diff) -> str | None:
 # -- deterministic brief -----------------------------------------------------
 
 # Templated advice per finding family: (collector, family) -> label, why it
-# matters, the next step. The family is the part of a finding key before its
-# first ":" or "/" (see _family), so "red:ci.yml" and "stale:pr-12" share
-# advice with their siblings. (collector, None) is that collector's default.
+# matters, the next step. The family (see _family) is what makes two findings
+# the same problem: usually the part of the key before its first ":" or "/",
+# so "red:ci.yml" and "red:docs.yml" share advice. (collector, None) is that
+# collector's default.
 _Play = tuple[str | None, str, str]
 
 
@@ -333,7 +384,7 @@ _PLAYBOOK: dict[tuple[str, str | None], _Play] = {
     ("vulns", None): _play(
         None,
         "A pinned dependency has a published security advisory. Whether it is reachable"
-        " depends on how the package is used, but the fixed version is known.",
+        " depends on how the package is used.",
         "Bump the package past the fixed version named in the evidence, in the lockfile it"
         " was found in, and run the tests.",
     ),
@@ -409,12 +460,6 @@ _PLAYBOOK: dict[tuple[str, str | None], _Play] = {
         " on it.",
         "Add the CI check as a required status check in the branch ruleset.",
     ),
-    ("settings", "vulnerability-alerts-off"): _play(
-        "Vulnerability alerts off",
-        "Vulnerability alerts are off, so GitHub will not tell you about advisories that"
-        " affect the repository.",
-        "Turn on Dependabot alerts under Settings, Code security.",
-    ),
 }
 _GENERIC_PLAY = _play(
     None,
@@ -424,12 +469,21 @@ _GENERIC_PLAY = _play(
 
 
 def _family(finding: Finding) -> str:
-    """What makes two findings the same problem. A vulnerability key names
-    one package and advisory, so it is its own family; elsewhere the text
-    after the first ":" or "/" is an instance (a workflow file, a pull
-    request number) of the family before it."""
+    """What makes two findings the same problem.
+
+    Findings that carry `evidence["group"]` (a package's advisories) are one
+    family per group, across repos: one upgrade, repeated. A backlog pull
+    request (`pr-<number>`) belongs to the family of its `evidence["state"]`,
+    "ready" or "stale". Elsewhere the text after the first ":" or "/" of the
+    key is an instance (a workflow file) of the family before it.
+    """
+    group = finding.evidence.get("group")
+    if isinstance(group, str) and group:
+        return group
     if finding.collector == "vulns":
-        return finding.key
+        return finding.key  # no group recorded: one advisory, its own family
+    if finding.collector == "backlog" and finding.key.startswith("pr-"):
+        return str(finding.evidence.get("state") or "pr")
     return re.split(r"[:/]", finding.key, maxsplit=1)[0]
 
 
@@ -441,9 +495,21 @@ def _deterministic_item(group: list[Finding], diff: Diff, new_ids: set[str]) -> 
         or _PLAYBOOK.get((first.collector, None))
         or _GENERIC_PLAY
     )
+    package = first.evidence.get("group") and (first.evidence.get("package") or _family(first))
     if len(group) == 1:
         title = f"{first.repo}: {first.title}"
         scope = first.detail.strip()
+    elif package:
+        # One package's advisories: "pillow 12.3.0: 43 advisories (29 high, 14 medium)".
+        noun = "advisories" if first.collector == "vulns" else "findings"
+        if len(repos) == 1:
+            title = f"{repos[0]}: {unit_title(group)}"
+            scope = f"{len(group)} {noun} against {package} in {repos[0]}. {unit_where(group)}"
+            scope = scope.strip()
+        else:
+            where = _name_list(repos) if len(repos) <= 3 else f"{len(repos)} repos"
+            title = f"{package}: {len(group)} {noun} in {where} ({severity_tally(group)})"
+            scope = f"{len(group)} {noun} across {_name_list(repos)}."
     else:
         label = label or first.title
         if len(repos) == 1:
@@ -488,6 +554,21 @@ def deterministic_brief(facts: Facts, diff: Diff) -> Brief:
     unread_note = _unread_note(diff)
     if unread_note:
         notes.append(unread_note)
+    not_run = _not_run(facts)
+    if not_run:
+        notes.append(
+            f"Not run this time: {_name_list(not_run, limit=6)}. Nothing is known about"
+            f" {'it' if len(not_run) == 1 else 'them'} from this run."
+        )
+    departed = list(getattr(diff, "departed", None) or [])
+    if departed:
+        gone = sorted({f.repo for f in departed})
+        notes.append(
+            f"{_plural(_count(departed), 'finding')} in {_name_list(gone)}"
+            f" {'was' if _count(departed) == 1 else 'were'} closed because the"
+            f" {'repo is' if len(gone) == 1 else 'repos are'} no longer in the fleet,"
+            " not because anything was fixed."
+        )
 
     groups: dict[tuple[str, str], list[Finding]] = {}
     for finding in findings:
@@ -517,15 +598,15 @@ def deterministic_brief(facts: Facts, diff: Diff) -> Brief:
     repo_count = _plural(len(facts.repos), "repo")
     unchecked = len(facts.errors)
     if not findings:
-        if unchecked or diff.unread:
+        if unchecked or diff.unread or not_run:
             headline = (
-                f"No findings across {repo_count}, but not everything could be checked;"
+                f"No findings across {repo_count}, but not everything was checked;"
                 " see the notes."
             )
         elif diff.resolved:
             headline = (
                 f"All clear across {repo_count}:"
-                f" {_plural(len(diff.resolved), 'finding')} resolved since the last run."
+                f" {_plural(_count(diff.resolved), 'finding')} resolved since the last run."
             )
         else:
             headline = f"All clear across {repo_count}."
@@ -534,32 +615,34 @@ def deterministic_brief(facts: Facts, diff: Diff) -> Brief:
         lead = items[0].title if items else findings[0].title
         if baseline:
             headline = (
-                f"First recorded run: {_plural(len(findings), 'finding')} as the baseline;"
+                f"First recorded run: {_plural(_count(findings), 'finding')} as the baseline;"
                 f" worst is {worst}: {lead}."
             )
         elif diff.new:
             headline = (
-                f"{_plural(len(diff.new), 'new finding')} (worst new: {_worst(list(diff.new))});"
+                f"{_plural(_count(diff.new), 'new finding')} (worst new: {_worst(list(diff.new))});"
                 f" worst open is {worst}: {lead}."
             )
         else:
             headline = f"Nothing new; worst open is {worst}: {lead}."
 
     parts = [
-        f"{_plural(len(findings), 'open finding')} across {repo_count}"
+        f"{_plural(_count(findings), 'open finding')} across {repo_count}"
         + (f" ({_severity_counts(findings)})." if findings else ".")
     ]
     if baseline:
         parts.append("This is the first recorded run, so there is nothing to compare it with yet.")
     else:
         parts.append(
-            f"Since the last run: {len(diff.new)} new, {len(diff.resolved)} resolved,"
-            f" {len(diff.persisting)} still open."
+            f"Since the last run: {_count(diff.new)} new, {_count(diff.resolved)} resolved,"
+            f" {_count(diff.persisting)} still open."
         )
     if unchecked:
         parts.append(f"{_plural(unchecked, 'check')} could not be read.")
     if diff.unread:
-        parts.append(f"{_plural(len(diff.unread), 'known finding')} could not be re-checked.")
+        parts.append(f"{_plural(_count(diff.unread), 'known finding')} could not be re-checked.")
+    if not_run:
+        parts.append(f"{_plural(len(not_run), 'collector')} did not run.")
 
     return Brief(
         mode="deterministic",
@@ -604,6 +687,51 @@ def extract_log_tail(text: str, lines: int = LOG_TAIL_LINES, cap: int = LOG_CAP)
     return _cap("\n".join(window), cap, keep="tail")
 
 
+def _is_group(unit: list[Finding]) -> bool:
+    return len(unit) > 1 and bool(unit[0].evidence.get("group"))
+
+
+def citable_groups(facts: Facts, diff: Diff | None) -> dict[str, list[str]]:
+    """Group id -> member finding ids, for every multi-finding group that is
+    open tonight (seen, or known and unread)."""
+    seen = {f.id for f in facts.findings}
+    unread = [f for f in (diff.unread if diff is not None else []) if f.id not in seen]
+    return {
+        group_id(unit): [f.id for f in unit]
+        for unit in units([*facts.findings, *unread])
+        if _is_group(unit)
+    }
+
+
+def compact_rows(pairs: list[tuple[Finding, str]], limit: int) -> tuple[list[str], int]:
+    """Rows "id | severity | status | title", worst first, for the agent.
+
+    Several findings of one group in one repo fold into one row under the
+    group id, so forty advisories against one package cost one line of
+    context. Returns the rows and how many were left off past `limit`.
+    """
+    status_of = {finding.id: status for finding, status in pairs}
+    entries: list[tuple[tuple, str]] = []
+    for unit in units(finding for finding, _ in pairs):
+        first = unit[0]
+        if _is_group(unit):
+            severity = unit_severity(unit)
+            counts: dict[str, int] = {}
+            for finding in unit:
+                counts[status_of[finding.id]] = counts.get(status_of[finding.id], 0) + 1
+            if len(counts) == 1:
+                status = next(iter(counts))
+            else:
+                status = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+            row = f"{group_id(unit)} | {severity} | {status} | {_plain(unit_title(unit))[:160]}"
+            entries.append(((-severity_rank(severity), first.collector, first.id), row))
+        else:
+            row = f"{first.id} | {first.severity} | {status_of[first.id]} | {_plain(first.title)[:160]}"
+            entries.append(((-severity_rank(first.severity), first.collector, first.id), row))
+    entries.sort(key=lambda entry: entry[0])
+    return [row for _, row in entries[:limit]], max(0, len(entries) - limit)
+
+
 class TriageTools:
     """The six read-only tools, as plain methods returning text.
 
@@ -628,6 +756,7 @@ class TriageTools:
             self._by_id[finding.id] = (finding, "unread")
         for finding in facts.findings:
             self._by_id[finding.id] = (finding, self._status(finding))
+        self.groups = citable_groups(facts, diff)
 
     # -- plumbing ----------------------------------------------------------
 
@@ -673,13 +802,6 @@ class TriageTools:
             return int(value) or None
         return None
 
-    def _rows(self, findings: list[tuple[Finding, str]], limit: int) -> str:
-        rows = [
-            f"{f.id} | {f.severity} | {status} | {_plain(f.title)[:160]}"
-            for f, status in findings[:limit]
-        ]
-        return "\n".join(rows)
-
     # -- tools -------------------------------------------------------------
 
     def list_findings(
@@ -688,8 +810,11 @@ class TriageTools:
         repo: str | None = None,
         min_severity: str | None = None,
         status: str | None = None,
+        group: str | None = None,
     ) -> str:
         try:
+            if group:
+                return self._expand_group(group)
             if min_severity and min_severity not in SEVERITIES:
                 return f"Refused: min_severity must be one of {', '.join(SEVERITIES)}."
             statuses = ("new", "persisting", "open", "unread", "resolved")
@@ -719,17 +844,42 @@ class TriageTools:
                 picked.append((finding, state))
             if not picked:
                 return "No findings match."
-            picked.sort(key=lambda p: (-severity_rank(p[0].severity), p[0].collector, p[0].id))
-            limit = 150
-            body = "id | severity | status | title\n" + self._rows(picked, limit)
-            if len(picked) > limit:
-                body += f"\n[{len(picked) - limit} more rows; narrow with the filters]"
+            rows, hidden = compact_rows(picked, 150)
+            body = "id | severity | status | title\n" + "\n".join(rows)
+            if hidden:
+                body += f"\n[{hidden} more rows; narrow with the filters]"
+            if any(" | " in row and row.split(" | ", 1)[0].endswith("/*") for row in rows):
+                body += (
+                    "\n[An id ending in /* is one package with several advisories. Cite it"
+                    " as it is to cover them all, or pass it as `group` to list each one.]"
+                )
             return self.wrap("list_findings", _cap(body, LIST_CAP))
         except Exception as exc:  # noqa: BLE001 - tools report, never raise
             return f"Error in list_findings: {type(exc).__name__}: {str(exc)[:200]}"
 
+    def _expand_group(self, group: Any) -> str:
+        """Every finding of one group id, one row each."""
+        name = group if isinstance(group, str) else ""
+        if name and not name.endswith("/*"):
+            name += "/*"
+        members = self.groups.get(name)
+        if members is None:
+            return (
+                f"No group with id {str(group)[:120]!r}. Group ids end in /* and are shown"
+                " by list_findings."
+            )
+        pairs = [self._by_id[i] for i in members if i in self._by_id]
+        pairs.sort(key=lambda p: (-severity_rank(p[0].severity), p[0].id))
+        rows = [
+            f"{f.id} | {f.severity} | {state} | {_plain(f.title)[:160]}" for f, state in pairs
+        ]
+        body = "id | severity | status | title\n" + "\n".join(rows)
+        return self.wrap(f"list_findings group {name}", _cap(body, LIST_CAP))
+
     def get_finding(self, id: str) -> str:
         try:
+            if isinstance(id, str) and id in self.groups:
+                return self._expand_group(id)
             entry = self._by_id.get(id) if isinstance(id, str) else None
             if entry is None:
                 return (
@@ -1028,7 +1178,9 @@ def _text(value: Any, what: str, limit: int, *, required: bool = True) -> str:
     return cleaned[:limit]
 
 
-def _known_ids(value: Any, known: set[str], what: str) -> tuple[list[str], list[str]]:
+def _known_ids(
+    value: Any, known: set[str], what: str, groups: dict[str, list[str]] | None = None
+) -> tuple[list[str], list[str]]:
     if not isinstance(value, list):
         raise TriageOutputError(f"{what} is not a list")
     good: list[str] = []
@@ -1036,14 +1188,17 @@ def _known_ids(value: Any, known: set[str], what: str) -> tuple[list[str], list[
     for entry in value:
         entry = entry.strip() if isinstance(entry, str) else str(entry)
         if entry in known:
-            if entry not in good:
-                good.append(entry)
+            members = [entry]
+        elif groups and entry in groups:
+            members = groups[entry]  # a group id stands for all of its findings
         else:
             bad.append(entry[:120])
+            continue
+        good += [member for member in members if member not in good]
     return good, bad
 
 
-def validate_agent_output(data: Any, facts: Facts) -> Brief:
+def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> Brief:
     """Turn the agent's structured output into a Brief, trusting none of it.
 
     Raises TriageOutputError when the shape is wrong or a severity is out of
@@ -1051,6 +1206,10 @@ def validate_agent_output(data: Any, facts: Facts) -> Brief:
     ids that do not exist are dropped, items and issues left citing nothing
     are dropped, issues for repos outside the fleet are dropped, and issue
     titles are forced to start with "Prompt: ".
+
+    A citable id is a finding seen tonight, a known finding that could not
+    be re-checked (`diff.unread`, which list_findings offers), or a group id
+    (see group_id), which is replaced by the ids of its members.
     """
     if isinstance(data, str):
         try:
@@ -1061,6 +1220,9 @@ def validate_agent_output(data: Any, facts: Facts) -> Brief:
         raise TriageOutputError("output is not an object")
 
     known = {finding.id for finding in facts.findings}
+    if diff is not None:
+        known |= {finding.id for finding in diff.unread}
+    groups = citable_groups(facts, diff)
     repos = {repo.name for repo in facts.repos}
     repairs: list[str] = []
     dropped_ids: list[str] = []
@@ -1077,7 +1239,7 @@ def validate_agent_output(data: Any, facts: Facts) -> Brief:
         if severity not in SEVERITIES:
             raise TriageOutputError(f"{what}.severity {str(severity)[:40]!r} is out of range")
         title = _text(raw.get("title"), f"{what}.title", 200)
-        ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids")
+        ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids", groups)
         dropped_ids += bad
         if not ids:
             repairs.append(f"Dropped the agent's item {title!r}: it cited no known finding.")
@@ -1114,7 +1276,7 @@ def validate_agent_output(data: Any, facts: Facts) -> Brief:
                 " in this fleet."
             )
             continue
-        ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids")
+        ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids", groups)
         dropped_ids += bad
         if not ids:
             repairs.append(f"Dropped the proposed issue {title!r}: it cited no known finding.")
@@ -1205,8 +1367,11 @@ finding was not in the previous run.
 
 Keep it short. At most about seven items, most important first; fewer is better when the \
 night was quiet, and an empty list is right when there is nothing to do. Every item cites \
-the ids of the findings it covers, copied exactly from the list. Ids that do not exist are \
-thrown away, and an item that cites none is thrown away with them. Whatever does not make \
+the ids of the findings it covers, copied exactly from the list. An id ending in /* is one \
+package with several advisories in one repo: cite it as it is to cover them all (one upgrade \
+usually clears the lot), and pass it to list_findings as `group` only if you need the \
+individual advisories. Ids that do not exist are thrown away, and an item that cites none is \
+thrown away with them. Whatever does not make \
 the cut can be covered by one sentence in the summary.
 
 For each item: the title names the problem and its scope. The analysis says why it matters \
@@ -1272,9 +1437,16 @@ def build_user_message(facts: Facts, diff: Diff, tools: TriageTools, config: Con
         )
     else:
         since = (
-            f"Since the last run: {len(diff.new)} new, {len(diff.persisting)} still open,"
-            f" {len(diff.resolved)} resolved, {len(diff.unread)} that could not be re-checked."
+            f"Since the last run: {_count(diff.new)} new, {_count(diff.persisting)} still open,"
+            f" {_count(diff.resolved)} resolved, {_count(diff.unread)} that could not be"
+            " re-checked."
         )
+        gone = list(getattr(diff, "departed", None) or [])
+        if gone:
+            since += (
+                f" {_plural(_count(gone), 'finding')} closed because"
+                f" {_name_list(sorted({f.repo for f in gone}))} left the fleet (not fixed)."
+            )
     budget = (
         f"You have room for about {max(1, config.max_turns - 3)} tool calls and a budget of"
         f" ${config.run_budget_usd:.2f} for this session; the brief itself has to fit inside"
@@ -1282,15 +1454,18 @@ def build_user_message(facts: Facts, diff: Diff, tools: TriageTools, config: Con
     )
     lines = [
         f"Run of {facts.generated_at}. {_plural(len(facts.repos), 'repo')} in the fleet,"
-        f" {_plural(len(findings), 'open finding')}"
+        f" {_plural(_count(findings), 'open finding')}"
         + (f" ({_severity_counts(findings)})." if findings else "."),
         since,
         f"Collectors run: {', '.join(facts.collectors_run) or 'none'}.",
         budget,
     ]
+    not_run = _not_run(facts)
+    if not_run:
+        lines.append(f"Collectors not run, so unknown tonight: {', '.join(not_run)}.")
     by_collector: dict[str, int] = {}
-    for finding in findings:
-        by_collector[finding.collector] = by_collector.get(finding.collector, 0) + 1
+    for unit in units(findings):
+        by_collector[unit[0].collector] = by_collector.get(unit[0].collector, 0) + 1
     if by_collector:
         lines.append(
             "Open findings by collector: "
@@ -1303,13 +1478,10 @@ def build_user_message(facts: Facts, diff: Diff, tools: TriageTools, config: Con
         lines += [f"- {note}" for note in error_notes]
 
     def rows(group: list[Finding], limit: int, status: str | None = None) -> str:
-        ranked = sorted(group, key=lambda f: (-severity_rank(f.severity), f.collector, f.id))
-        body = "\n".join(
-            f"{f.id} | {f.severity} | {status or tools._status(f)} | {_plain(f.title)[:160]}"
-            for f in ranked[:limit]
-        )
-        if len(ranked) > limit:
-            body += f"\n[{len(ranked) - limit} more; use list_findings]"
+        shown, hidden = compact_rows([(f, status or tools._status(f)) for f in group], limit)
+        body = "\n".join(shown)
+        if hidden:
+            body += f"\n[{hidden} more; use list_findings]"
         return body
 
     sections: list[str] = []
@@ -1340,6 +1512,29 @@ class AgentUsage:
     output_tokens: int = 0
     turns: int = 0
     init: dict[str, Any] = field(default_factory=dict)
+    # True once the prompt has gone to a session, so money may have been spent.
+    started: bool = False
+    # Token usage per API message as it streams, keyed by message id. Only a
+    # ResultMessage carries a cost; if none arrives (timeout, a dead CLI) these
+    # are the evidence that the attempt was not free.
+    streamed: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def note_stream(self, message: Any) -> None:
+        """Keep the running token count from one assistant message."""
+        counts = getattr(message, "usage", None)
+        if not isinstance(counts, dict):
+            return
+        # One API message arrives as several SDK messages (one per content
+        # block) that repeat its usage; the last copy is the complete one.
+        key = str(getattr(message, "message_id", None) or len(self.streamed))
+        self.streamed[key] = counts
+        self.turns = len(self.streamed)
+        self.input_tokens = sum(
+            int(row.get(name) or 0)
+            for row in self.streamed.values()
+            for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        self.output_tokens = sum(int(row.get("output_tokens") or 0) for row in self.streamed.values())
 
 
 class AgentFailure(Exception):
@@ -1478,6 +1673,7 @@ async def _agent_session(
     workdir: str,
 ) -> Brief:
     from claude_agent_sdk import (
+        AssistantMessage,
         ResultMessage,
         SystemMessage,
         ToolAnnotations,
@@ -1502,7 +1698,9 @@ async def _agent_session(
         "list_findings",
         "List tonight's findings as compact rows (id | severity | status | title), worst"
         " first. All filters are optional. status is one of new, persisting, open, unread,"
-        " resolved; resolved findings are listed only when asked for.",
+        " resolved; resolved findings are listed only when asked for. Several advisories"
+        " against one package in one repo come back as one row whose id ends in /*, with"
+        " counts per severity; pass that id as group to list each advisory.",
         schema(
             {
                 "collector": string,
@@ -1512,6 +1710,10 @@ async def _agent_session(
                     "type": "string",
                     "enum": ["new", "persisting", "open", "unread", "resolved"],
                 },
+                "group": {
+                    "type": "string",
+                    "description": "A group id ending in /*: list its findings one by one.",
+                },
             },
             [],
         ),
@@ -1520,7 +1722,11 @@ async def _agent_session(
     async def list_findings(args: dict[str, Any]) -> dict[str, Any]:
         return text_result(
             tools.list_findings(
-                args.get("collector"), args.get("repo"), args.get("min_severity"), args.get("status")
+                args.get("collector"),
+                args.get("repo"),
+                args.get("min_severity"),
+                args.get("status"),
+                args.get("group"),
             )
         )
 
@@ -1609,6 +1815,7 @@ async def _agent_session(
     refused: AgentFailure | None = None
     # Leave the loop with `break`, never by raising inside it: the stream is
     # an async generator over a subprocess and must be closed from here.
+    usage.started = True
     async with aclosing(query(prompt=prompt, options=options)) as stream:
         try:
             async for message in stream:
@@ -1623,6 +1830,8 @@ async def _agent_session(
                     except AgentFailure as exc:
                         refused = exc
                         break
+                elif isinstance(message, AssistantMessage):
+                    usage.note_stream(message)
                 elif isinstance(message, ResultMessage):
                     _record_result(message, usage)
                     final = message
@@ -1648,7 +1857,7 @@ async def _agent_session(
         output = final.result  # validate_agent_output parses JSON text
     if output is None:
         raise AgentFailure("the session returned no structured output")
-    return validate_agent_output(output, facts)
+    return validate_agent_output(output, facts, diff)
 
 
 def run_agent(
@@ -1718,6 +1927,20 @@ def run_triage(facts: Facts, diff: Diff, config: Config, gh: GH, *, use_agent: b
             fallback.output_tokens = usage.output_tokens
             fallback.turns = usage.turns
             note += f" The attempt cost ${usage.cost_usd:.2f}, which is recorded."
+        elif usage.started and usage.cost_usd is None:
+            # No result message, so no cost: say so instead of implying zero.
+            fallback.cost_unknown = True
+            fallback.model = usage.model or config.model
+            fallback.input_tokens = usage.input_tokens
+            fallback.output_tokens = usage.output_tokens
+            fallback.turns = usage.turns
+            note += " Agent attempt cost unknown: the session ended before reporting it"
+            if usage.input_tokens or usage.output_tokens:
+                note += (
+                    f" (at least {usage.input_tokens:,} tokens in and"
+                    f" {usage.output_tokens:,} out were used)"
+                )
+            note += ". It is in the ledger as an unpriced row, not in the totals."
         fallback.notes.insert(1, note)
         return fallback
     except Exception as exc:  # noqa: BLE001 - belt and braces; see run_agent

@@ -1,10 +1,46 @@
 # Nightly roll call. Copy this into a PRIVATE repo that holds your muster.yaml:
 # the brief names every repo you own, including private ones.
 #
+# Repository variables (Settings, Secrets and variables, Actions, Variables):
+#   MUSTER_SOURCE  where pip installs muster from, pinned to a tag or commit.
+#                  Public repo:
+#                    git+https://github.com/OWNER/muster@v0.1.0
+#                  Private repo: pip cannot clone it anonymously, so also set
+#                  the MUSTER_SOURCE_TOKEN secret (a fine-grained PAT with
+#                  Contents: read on that one repo) and keep the variable in
+#                  the same plain form; the Install step hands the token to
+#                  git for github.com without writing it into the URL.
+#                  Always pin (@tag or @sha): an unpinned install runs
+#                  whatever was pushed last with your tokens in scope.
+#
 # Secrets:
-#   MUSTER_GH_TOKEN    fine-grained PAT, all repositories, read-only:
-#                      Actions, Administration, Contents, Dependabot alerts,
-#                      Issues, Metadata, Pull requests, Secret scanning alerts.
+#   MUSTER_GH_TOKEN    fine-grained PAT, owner's account, all repositories,
+#                      every permission below read-only. What each one feeds:
+#                        Metadata              the repo list, repo settings,
+#                                              and rulesets (settings)
+#                        Actions               workflows and runs (ci), job
+#                                              logs (the agent's log tool)
+#                        Administration        classic branch protection
+#                                              (settings)
+#                        Contents              lockfiles (vulns), workflow
+#                                              files and README (actions),
+#                                              dependabot.yml and manifests
+#                                              (deps), files the agent reads
+#                        Dependabot alerts     open alerts (deps)
+#                        Issues                the open "Prompt:" queue
+#                                              (backlog)
+#                        Pull requests         open PRs and their reviews
+#                                              (backlog)
+#                        Secret scanning alerts  open alerts (settings)
+#                      Not grantable to a fine-grained PAT: Checks. Check
+#                      runs on private repos are therefore unreadable with
+#                      this token. muster then reports those pull requests
+#                      with checks "unknown" (never as ready to merge) and
+#                      lists the read under "Could not check"; the agent's
+#                      log tool loses annotations and keeps the log tail.
+#                      Public repos are not affected. A classic PAT with the
+#                      `repo` scope reads check runs, at the price of being
+#                      able to write.
 #   ANTHROPIC_API_KEY  Console API key. Omit it and the run falls back to the
 #                      deterministic brief.
 name: nightly
@@ -16,6 +52,10 @@ on:
     inputs:
       no_agent:
         description: Skip the triage agent
+        type: boolean
+        default: false
+      bootstrap:
+        description: Start a new history (first run, or after losing the cache on purpose)
         type: boolean
         default: false
 
@@ -53,15 +93,74 @@ jobs:
           key: muster-state-${{ github.run_id }}
           restore-keys: muster-state-
 
+      # A restore miss is not an error to actions/cache: the run would start
+      # from an empty history, call every finding new, lose the month's spend
+      # ledger, and then save that empty history as the newest cache, so the
+      # real one is never restored again. GitHub evicts caches unused for 7
+      # days or over the size limit, so this does happen. Fail instead, and
+      # make starting over a decision: run the workflow by hand with
+      # "bootstrap" ticked.
+      - name: Require the history
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap && 'true' || 'false' }}
+        run: |
+          if [ -f state/state.db ]; then
+            exit 0
+          fi
+          if [ "$BOOTSTRAP" = "true" ]; then
+            echo "No state.db restored; starting a new history because bootstrap was requested."
+            exit 0
+          fi
+          echo "::error::state/state.db was not restored from the cache. Refusing to start a new history silently. Re-run with the bootstrap input if that is what you want."
+          exit 1
+
       - name: Install
-        run: pip install "muster[agent] @ git+https://github.com/${{ github.repository_owner }}/muster"
+        env:
+          MUSTER_SOURCE: ${{ vars.MUSTER_SOURCE }}
+          MUSTER_SOURCE_TOKEN: ${{ secrets.MUSTER_SOURCE_TOKEN }}
+        run: |
+          if [ -z "$MUSTER_SOURCE" ]; then
+            echo "::error::Set the MUSTER_SOURCE repository variable, for example git+https://github.com/OWNER/muster@v0.1.0"
+            exit 1
+          fi
+          case "$MUSTER_SOURCE" in
+            *@*) ;;
+            *) echo "::error::MUSTER_SOURCE must be pinned to a tag or commit (append @ref)"; exit 1 ;;
+          esac
+          if [ -n "$MUSTER_SOURCE_TOKEN" ]; then
+            # For this job only: git sends the token as a header to github.com.
+            auth=$(printf 'x-access-token:%s' "$MUSTER_SOURCE_TOKEN" | base64 -w0)
+            git config --global "http.https://github.com/.extraheader" "AUTHORIZATION: basic $auth"
+          fi
+          pip install "muster[agent] @ $MUSTER_SOURCE"
+          git config --global --unset-all "http.https://github.com/.extraheader" || true
 
+      # Exit 3 means the brief was written but a collector could not check
+      # the fleet (see the README). Keep going so the brief is published,
+      # and fail the job at the end.
       - name: Roll call
-        run: muster run $NO_AGENT
+        id: muster
+        run: |
+          status=0
+          muster run $NO_AGENT || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            exit "$status"
+          fi
 
+      # A job summary over 1 MiB is rejected whole. Keep the top of the
+      # brief, cut at a line, and point at the artifact for the rest.
       - name: Job summary
         if: always()
-        run: test -f state/latest.md && cat state/latest.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          test -f state/latest.md || exit 0
+          limit=900000
+          if [ "$(wc -c < state/latest.md)" -le "$limit" ]; then
+            cat state/latest.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            head -c "$limit" state/latest.md | sed '$d' >> "$GITHUB_STEP_SUMMARY"
+            printf '\n\n**Cut here to fit the job summary. The full brief is in the run artifact.**\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -73,8 +172,15 @@ jobs:
             state/brief.json
           retention-days: 30
 
+      # Only save a history this run actually had or was told to create.
       - uses: actions/cache/save@v4
-        if: always()
+        if: always() && hashFiles('state/state.db') != ''
         with:
           path: state/state.db
           key: muster-state-${{ github.run_id }}
+
+      - name: Fail when the brief is incomplete
+        if: steps.muster.outputs.status == '3'
+        run: |
+          echo "::error::muster exited 3: the brief was written and uploaded, but at least one collector could not check the fleet. See Could not check in the brief."
+          exit 3

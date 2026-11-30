@@ -524,6 +524,7 @@ def test_one_finding_per_package_and_advisory_with_evidence():
     assert finding.evidence == {
         "package": "jinja2",
         "ecosystem": "PyPI",
+        "group": "PyPI/jinja2",
         "lockfiles": ["uv.lock"],
         "dependency": "transitive",
         "dev": False,
@@ -743,9 +744,8 @@ def test_dev_only_packages_are_capped_below_critical():
     assert {f.key: f.severity for f in uncapped}["npm/vitest/GHSA-dev1-dev1-dev1"] == "critical"
 
 
-def test_a_wall_of_advisories_for_one_package_rolls_up():
-    files = {("widget", "uv.lock"): UV_LOCK}
-    ids = [f"GHSA-pil{n}-pil{n}-pil{n}" for n in range(7)]
+def _pillow_wall(count):
+    ids = [f"GHSA-pil{n}-pil{n}-pil{n}" for n in range(count)]
     labels = ["MODERATE", "HIGH", "CRITICAL", "HIGH", "LOW", "MODERATE", "HIGH"]
     advisories = {
         vuln_id: with_fixes(
@@ -759,25 +759,64 @@ def test_a_wall_of_advisories_for_one_package_rolls_up():
         )
         for n, vuln_id in enumerate(ids)
     }
-    osv = FakeOSV(vulnerable={("PyPI", "pillow", "10.0.0"): ids}, advisories=advisories)
-    findings, ctx, _, _ = run(files, osv)
-    assert not ctx.errors
-    assert [f.key for f in findings] == ["PyPI/pillow/many"]
-    finding = findings[0]
-    assert finding.severity == "critical"
-    assert finding.title == (
-        "pillow 10.0.0: 7 known vulnerabilities (1 critical, 3 high, 2 medium, 1 low)"
-    )
-    assert "lowest version with every listed fix is 10.3.0" in finding.detail
-    assert finding.evidence["advisory_count"] == 7
-    assert finding.evidence["fixed_by_upgrading_to"] == "10.3.0"
-    assert finding.evidence["advisories"][0]["id"] == "GHSA-pil2-pil2-pil2"
-    assert sorted(a["id"] for a in finding.evidence["advisories"]) == ids
+    return ids, FakeOSV(vulnerable={("PyPI", "pillow", "10.0.0"): ids}, advisories=advisories)
 
-    # Raising the threshold (or 0) gives the individual findings back.
-    for value in (7, 0):
-        each, _, _, _ = run(files, osv, thresholds={"vulns_rollup_over": value})
-        assert sorted(f.key for f in each) == [f"PyPI/pillow/{i}" for i in ids]
+
+def test_a_wall_of_advisories_stays_one_finding_per_advisory():
+    files = {("widget", "uv.lock"): UV_LOCK}
+    ids, osv = _pillow_wall(7)
+    # The old roll-up threshold is ignored if a config still carries it.
+    for thresholds in (None, {"vulns_rollup_over": 5}):
+        findings, ctx, _, _ = run(files, osv, thresholds=thresholds)
+        assert not ctx.errors
+        assert sorted(f.key for f in findings) == [f"PyPI/pillow/{i}" for i in ids]
+    by_key = {f.key: f for f in findings}
+    assert by_key[f"PyPI/pillow/{ids[2]}"].severity == "critical"
+    assert by_key[f"PyPI/pillow/{ids[4]}"].severity == "low"
+    # What the report groups on, without parsing the key.
+    for finding in findings:
+        assert finding.evidence["group"] == "PyPI/pillow"
+        assert finding.evidence["package"] == "pillow"
+        assert finding.evidence["ecosystem"] == "PyPI"
+        assert finding.evidence["installed"] == ["10.0.0"]
+
+
+def test_one_more_advisory_adds_one_key_and_moves_none():
+    # Five to six used to swap five findings for one roll-up: "5 resolved,
+    # 1 new" on the night things got worse.
+    files = {("widget", "uv.lock"): UV_LOCK}
+    before = {f.id for f in run(files, _pillow_wall(5)[1])[0]}
+    after = {f.id for f in run(files, _pillow_wall(6)[1])[0]}
+    assert len(before) == 5
+    assert before < after
+    assert after - before == {"vulns:widget:PyPI/pillow/GHSA-pil5-pil5-pil5"}
+
+
+def test_a_later_ghsa_alias_moves_the_key_but_evidence_still_names_the_old_id():
+    # No memoryless rule keeps the key still when a database adds a GHSA
+    # alias afterwards. The evidence carries every id, so the state layer can
+    # recognise the finding under its new key.
+    files = {("widget", "uv.lock"): UV_LOCK}
+    key = ("PyPI", "pillow", "10.0.0")
+    early = FakeOSV(
+        vulnerable={key: ["PYSEC-2024-7"]},
+        advisories={"PYSEC-2024-7": advisory("PYSEC-2024-7", "pillow", aliases=["CVE-2024-7777"])},
+    )
+    late = FakeOSV(
+        vulnerable={key: ["PYSEC-2024-7"]},
+        advisories={
+            "PYSEC-2024-7": advisory(
+                "PYSEC-2024-7", "pillow", aliases=["CVE-2024-7777", "GHSA-late-late-late"]
+            )
+        },
+    )
+    (first,) = run(files, early)[0]
+    (second,) = run(files, late)[0]
+    assert first.key == "PyPI/pillow/CVE-2024-7777"
+    assert second.key == "PyPI/pillow/GHSA-late-late-late"
+    old_ids = {first.evidence["advisory"], *first.evidence["aliases"]}
+    new_ids = {second.evidence["advisory"], *second.evidence["aliases"]}
+    assert old_ids <= new_ids
 
 
 def test_osv_down_is_one_collector_error_and_no_vuln_findings():
@@ -1123,7 +1162,7 @@ def test_a_package_pinned_as_dev_in_one_lockfile_and_runtime_in_another_is_runti
     assert scan.installed[("PyPI", "pillow")].dev is False
 
 
-def test_roll_up_of_a_dev_only_package_is_capped_and_says_how_many_were_lowered():
+def test_a_wall_of_advisories_for_a_dev_only_package_is_capped_one_by_one():
     ids = [f"GHSA-pil{i}-pil{i}-pil{i}" for i in range(1, 7)]
     levels = ["CRITICAL", "CRITICAL", "HIGH", "MODERATE", "MODERATE", "LOW"]
     osv = FakeOSV(
@@ -1133,9 +1172,12 @@ def test_roll_up_of_a_dev_only_package_is_capped_and_says_how_many_were_lowered(
             for i, level in zip(ids, levels, strict=True)
         },
     )
-    (finding,) = run({("widget", "uv.lock"): DEV_ONLY_LOCK}, osv)[0]
-    assert finding.key == "PyPI/pillow/many"
-    assert finding.severity == "high"
-    assert finding.evidence["scope"] == "development"
-    assert finding.evidence["by_severity"] == {"high": 3, "medium": 2, "low": 1}
-    assert finding.evidence["lowered_by_dev_cap"] == 2
+    findings = run({("widget", "uv.lock"): DEV_ONLY_LOCK}, osv)[0]
+    assert [f.key for f in findings] == [f"PyPI/pillow/{i}" for i in ids]
+    assert [f.severity for f in findings] == ["high", "high", "high", "medium", "medium", "low"]
+    assert all(f.evidence["scope"] == "development" for f in findings)
+    assert [f.evidence.get("severity_before_dev_cap") for f in findings][:3] == [
+        "critical",
+        "critical",
+        None,
+    ]

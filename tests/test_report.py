@@ -638,3 +638,171 @@ def test_real_brief_dataclasses_render_if_triage_has_landed():
     markdown, page = both(f, diff, brief)
     assert "no model was used" in markdown
     assert "no model was used" in page
+
+
+# -- spend, when the agent failed ---------------------------------------------
+
+
+def test_spend_shows_what_a_failed_agent_attempt_cost():
+    brief = Brief(mode="deterministic", cost_usd=1.5, model="claude-test", turns=40)
+    markdown, page = both(facts([]), Diff(), brief)
+    for text in (markdown, page):
+        assert "This run: $1.50 · claude-test · 40 turns" in text
+        assert "The agent attempt failed, so the brief is deterministic." in text
+        assert "cost nothing" not in text and "no model was used." not in text
+
+
+def test_spend_says_so_when_the_cost_of_an_attempt_is_unknown():
+    brief = Brief(mode="deterministic", cost_usd=None, turns=3, input_tokens=900, output_tokens=40)
+    brief.cost_unknown = True
+    markdown, page = both(facts([]), Diff(), brief)
+    for text in (markdown, page):
+        assert "This run: cost unknown (the agent session ended before reporting it)" in text
+        assert "900 tokens in, 40 out" in text
+        assert "The totals below do not include this attempt." in text
+        assert "cost nothing" not in text
+
+
+# -- one package, many advisories ----------------------------------------------
+
+
+def advisory(repo, package, number, severity, version="12.3.0", fixed=None):
+    return finding(
+        "vulns",
+        repo,
+        f"PyPI/{package}/GHSA-{number:04d}",
+        severity,
+        f"{package} {version}: bug number {number} (GHSA-{number:04d})",
+        detail="Pinned in uv.lock.",
+        evidence={
+            "package": package,
+            "ecosystem": "PyPI",
+            "group": f"PyPI/{package}",
+            "installed": [version],
+            "advisory": f"GHSA-{number:04d}",
+            "summary": f"bug number {number}",
+            "lockfiles": ["uv.lock"],
+            "fixed": fixed or ["12.4.1"],
+        },
+        url=f"https://github.com/advisories/GHSA-{number:04d}",
+    )
+
+
+def pillow(repo="home"):
+    return [advisory(repo, "pillow", n, "high" if n < 29 else "medium") for n in range(43)]
+
+
+def test_one_packages_advisories_are_one_row_counted_once():
+    many = pillow()
+    red = finding("ci", "home", "red", "high", "CI is red")
+    other = advisory("home", "jinja2", 900, "medium", "3.1.0")
+    found = [*many, red, other]
+    diff = Diff(persisting=found, first_seen={f.id: "2026-11-25T06:00:00+00:00" for f in found})
+    markdown, page = both(facts(found, repos=["home"]), diff)
+    title = "pillow 12.3.0: 43 advisories (29 high, 14 medium)"
+    for text in (markdown, page):
+        assert text.count(title) == 1
+        assert "Upgrading to 12.4.1 clears all 43." in text
+        # Every advisory is still there, linked.
+        assert text.count("https://github.com/advisories/GHSA-00") == 43
+        assert "Several advisories against one package in one repo count once" in text
+    # The strip, the headings, the open line, and the fleet table agree: 3.
+    assert "**3 still open**" in markdown
+    assert "## Still open (3)" in markdown
+    assert "**HIGH** (2)" in markdown and "**MEDIUM** (1)" in markdown
+    assert "Open now: 2 high, 1 medium, across 1 repo." in markdown
+    row = next(line for line in markdown.splitlines() if line.startswith("| [home]"))
+    assert row.split(" | ")[1:] == ["HIGH", "1", "", "", "2", "", "", "3 |"]
+    # Markdown: a compact indented list, one line per severity.
+    lines = markdown.splitlines()
+    at = next(i for i, line in enumerate(lines) if title in line)
+    assert lines[at].startswith(f"- {md(title)} · home · vulns · ")
+    assert lines[at + 2].startswith("  - high (29): [GHSA-0000](https://github.com/advisories/GHSA-0000), ")
+    assert lines[at + 3].startswith("  - medium (14): [GHSA-0029](")
+    # A lone advisory is an ordinary row.
+    assert "[jinja2 3.1.0: bug number 900 (GHSA-0900)](" in markdown
+    # HTML: the advisories sit in a <details> under the roll-up.
+    assert f'<details class="pkg"><summary>{title}</summary><ul class="adv">' in page
+    assert page.count("<li><span class=\"badge high\">HIGH</span> <a href") == 29
+    assert "bug number 7</li>" in page
+    assert '<span class="n">3</span>' in page
+
+
+def test_new_advisories_group_apart_from_the_ones_already_open():
+    many = pillow()
+    diff = Diff(new=many[:2], persisting=many[2:], first_seen={f.id: NOW for f in many})
+    markdown, _ = both(facts(many, repos=["home"]), diff)
+    assert "**1 new**" in markdown and "**1 still open**" in markdown
+    assert "pillow 12.3.0: 2 advisories (2 high)" in markdown
+    assert "pillow 12.3.0: 41 advisories (27 high, 14 medium)" in markdown
+    assert "Open now: 1 high, across 1 repo." in markdown
+
+
+def test_do_first_compacts_many_findings_in_one_repo():
+    many = pillow()
+    red = finding("ci", "widget", "red", "high", "CI is red")
+    item = BriefItem("Upgrade pillow", "high", [*(f.id for f in many), red.id], "Why.", "Do it.")
+    found = [*many, red]
+    markdown, page = both(facts(found), Diff(persisting=found), Brief(items=[item]))
+    assert (
+        "Findings: [home](https://github.com/octo/home) (vulns ×43),"
+        " [widget](https://github.com/octo/widget/actions) (ci)" in markdown
+    )
+    assert markdown.count("and 35 more") == 0
+    assert '<a href="https://github.com/octo/home" rel="noopener noreferrer">home</a>' in page
+    assert "(vulns ×43)" in page
+
+
+# -- left the fleet -------------------------------------------------------------
+
+
+def test_departed_findings_get_their_own_section_and_are_not_fixes():
+    gone = [finding("ci", "old", "red", "high", "CI is red"), *pillow("old")]
+    fixed = finding("deps", "widget", "dependabot-config", "low", "No Dependabot config")
+    diff = Diff(resolved=[fixed], departed=gone, first_seen={f.id: NOW for f in [*gone, fixed]})
+    markdown, page = both(facts([], repos=["widget"]), diff)
+    line = "2 findings in old were closed because the repo is no longer checked (worst: high)."
+    assert "## Left the fleet (2)" in markdown and f"- {line}" in markdown
+    assert "## Resolved since last night (1)" in markdown
+    resolved = markdown[markdown.index("## Resolved") : markdown.index("## Left the fleet")]
+    assert "No Dependabot config" in resolved and "CI is red" not in resolved
+    assert "**1 resolved**" in markdown and "**2 left the fleet**" in markdown
+    assert 'id="departed"' in page and "Closed without being fixed" in page
+    assert "pillow" not in markdown  # a count is enough for a repo that is gone
+    # No departed findings, no section.
+    assert "Left the fleet" not in both(facts([]), Diff(resolved=[fixed]))[0]
+
+
+# -- scoped errors ----------------------------------------------------------------
+
+
+def test_could_not_check_names_the_check_when_an_error_has_one():
+    errors = [
+        CollectorError("deps", "widget", "HTTP 403", check="alerts"),
+        CollectorError("ci", "widget", "timed out"),
+    ]
+    markdown, page = both(facts([], errors=errors), Diff())
+    assert "- deps · widget · alerts check only: HTTP 403" in markdown
+    assert "- ci · widget: timed out" in markdown
+    assert "<b>deps · widget · alerts check only</b>: HTTP 403" in page
+
+
+def test_repos_sharing_one_exact_title_collapse_even_when_the_key_has_other_titles():
+    plain = [finding("deps", f"widget-{i}", "dependabot-config", "low", "No Dependabot config") for i in range(5)]
+    odd = finding("deps", "gadget", "dependabot-config", "low", "Dependabot config does not cover pip")
+    found = [*plain, odd]
+    markdown, _ = both(facts(found), Diff(persisting=found))
+    assert "- No Dependabot config · **5 repos** · deps" in markdown
+    assert "Dependabot config does not cover pip](" in markdown
+    assert "## Still open (6)" in markdown
+
+
+def test_the_same_error_in_many_repos_is_one_line_but_still_counted_per_repo():
+    errors = [CollectorError("ci", f"widget-{i}", "rate limit exceeded (HTTP 403)") for i in range(3)]
+    errors.append(CollectorError("ci", "gadget", "timed out"))
+    markdown, page = both(facts([], errors=errors), Diff())
+    line = "- ci · 3 repos (widget-0, widget-1, widget-2): rate limit exceeded (HTTP 403)"
+    assert line in markdown and "- ci · gadget: timed out" in markdown
+    assert markdown.count("rate limit exceeded") == 1
+    assert "**4 could not check**" in markdown
+    assert 'Errors <span class="n">4</span>' in page

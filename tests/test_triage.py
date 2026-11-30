@@ -73,8 +73,15 @@ def fleet() -> tuple[Facts, Any]:
         for name in ("gadget", "sprocket", "widget")
     ]
     stale = [
-        finding("backlog", "widget", "stale:pr-3", "low", "PR #3 has been open for 40 days"),
-        finding("backlog", "gadget", "stale:pr-3", "low", "PR #3 has been open for 90 days"),
+        finding(
+            "backlog",
+            name,
+            "pr-3",
+            "low",
+            f"PR #3 has been open for {days} days",
+            evidence={"state": "stale"},
+        )
+        for name, days in (("widget", 40), ("gadget", 90))
     ]
     advisory = finding("vulns", "gadget", "PyPI/requests/GHSA-xxxx", "critical", "requests: GHSA-xxxx")
     license_note = finding("settings", "sprocket", "no-license", "info", "No LICENSE file")
@@ -103,8 +110,44 @@ def fleet() -> tuple[Facts, Any]:
 
 
 def empty_fleet() -> tuple[Facts, Any]:
-    facts = Facts(generated_at=NOW, owner="octo", repos=[Repo("widget")], collectors_run=["ci"])
+    facts = Facts(
+        generated_at=NOW,
+        owner="octo",
+        repos=[Repo("widget")],
+        collectors_run=["ci", "backlog", "deps", "vulns", "actions", "settings"],
+    )
     return facts, Diff()
+
+
+def advisory(repo: str, package: str, number: int, severity: str, version: str = "1.0") -> Finding:
+    """One vulns finding as the collector emits it: one per advisory."""
+    return finding(
+        "vulns",
+        repo,
+        f"PyPI/{package}/GHSA-{number:04d}",
+        severity,
+        f"{package} {version}: bug {number} (GHSA-{number:04d})",
+        detail="Pinned in uv.lock.",
+        evidence={
+            "package": package,
+            "ecosystem": "PyPI",
+            "group": f"PyPI/{package}",
+            "installed": [version],
+            "advisory": f"GHSA-{number:04d}",
+        },
+        url=f"https://github.com/advisories/GHSA-{number:04d}",
+    )
+
+
+def pillow_fleet() -> tuple[Facts, Any, list[Finding]]:
+    """43 advisories against one package in one repo, and one red workflow."""
+    pillow = [advisory("widget", "pillow", n, "high" if n < 29 else "medium", "12.3.0") for n in range(43)]
+    red = finding("ci", "widget", "red:ci.yml", "high", "Workflow CI is failing on main")
+    facts = Facts(
+        NOW, "octo", [Repo("widget")], [*pillow, red], [], ["ci", "backlog", "deps", "vulns", "actions", "settings"]
+    )
+    diff = Diff(new=pillow[:2], persisting=[*pillow[2:], red])
+    return facts, diff, pillow
 
 
 # -- Brief -------------------------------------------------------------------
@@ -161,10 +204,8 @@ def test_deterministic_brief_groups_orders_and_notes():
 
     # Two stale pull requests in different repos are one item, even though
     # the pull request numbers in their keys are unrelated.
-    assert sorted(brief.items[3].finding_ids) == [
-        "backlog:gadget:stale:pr-3",
-        "backlog:widget:stale:pr-3",
-    ]
+    assert sorted(brief.items[3].finding_ids) == ["backlog:gadget:pr-3", "backlog:widget:pr-3"]
+    assert brief.items[3].title == "Stale pull requests in gadget and widget"
     # info never becomes a "do first" item
     assert all("no-license" not in " ".join(item.finding_ids) for item in brief.items)
 
@@ -217,7 +258,72 @@ def test_deterministic_brief_never_says_all_clear_when_something_was_unread():
     facts.errors.append(CollectorError("ci", None, "gh timed out"))
     brief = deterministic_brief(facts, diff)
     assert "All clear" not in brief.headline
-    assert "not everything could be checked" in brief.headline
+    assert "not everything was checked" in brief.headline
+
+
+def test_deterministic_brief_does_not_say_all_clear_when_collectors_were_not_run():
+    facts, diff = empty_fleet()
+    facts.collectors_run = ["ci"]  # as with `--only ci`
+    brief = deterministic_brief(facts, diff)
+    assert "All clear" not in brief.headline
+    assert "not everything was checked" in brief.headline
+    assert "5 collectors did not run" in brief.summary
+    assert any(
+        "Not run this time: backlog, deps, vulns, actions, and settings" in note
+        for note in brief.notes
+    )
+
+
+def test_deterministic_brief_backlog_prs_group_by_state_not_by_number():
+    ready = [
+        finding("backlog", "widget", f"pr-{n}", "low", f"PR #{n} is green", evidence={"state": "ready"})
+        for n in (4, 9)
+    ]
+    stale = finding("backlog", "widget", "pr-5", "low", "PR #5 is old", evidence={"state": "stale"})
+    facts = Facts(NOW, "octo", [Repo("widget")], [*ready, stale])
+    brief = deterministic_brief(facts, Diff(persisting=[*ready, stale]))
+    assert sorted(len(item.finding_ids) for item in brief.items) == [1, 2]
+    both = next(item for item in brief.items if len(item.finding_ids) == 2)
+    assert "green and only waiting for a merge" in both.title
+    assert "Review and merge them" in both.action
+
+
+def test_deterministic_brief_rolls_one_packages_advisories_into_one_item():
+    facts, diff, _pillow = pillow_fleet()
+    brief = deterministic_brief(facts, diff)
+    assert len(brief.items) == 2
+    item = next(i for i in brief.items if len(i.finding_ids) == 43)
+    assert item.title == "widget: pillow 12.3.0: 43 advisories (29 high, 14 medium)"
+    assert item.severity == "high"
+    assert "2 of 43 are new" in item.analysis
+    assert "Bump the package" in item.action
+    # Counted as the brief counts: the package once, at its worst severity.
+    assert "2 open findings across 1 repo (2 high)." in brief.summary
+    # The package has members in both lists, so it is in both counts.
+    assert "1 new, 0 resolved, 2 still open" in brief.summary
+
+
+def test_deterministic_brief_groups_a_package_across_repos():
+    findings = [advisory(repo, "pillow", n, "high") for repo in ("gadget", "widget") for n in (1, 2)]
+    facts = Facts(NOW, "octo", [Repo("gadget"), Repo("widget")], findings)
+    brief = deterministic_brief(facts, Diff(persisting=findings))
+    assert [i.title for i in brief.items] == ["pillow: 4 advisories in gadget and widget (4 high)"]
+
+
+def test_deterministic_brief_says_departed_findings_were_not_fixed():
+    facts, diff = empty_fleet()
+    diff.departed = [finding("ci", "old", "red:ci.yml", "high", "red")]
+    brief = deterministic_brief(facts, diff)
+    assert any("1 finding in old was closed because the repo is no longer" in n for n in brief.notes)
+    assert "resolved" not in brief.headline
+
+
+def test_scoped_errors_are_described_as_one_check_not_the_whole_collector():
+    facts, diff = empty_fleet()
+    facts.errors = [CollectorError("deps", "widget", "HTTP 403", check="alerts")]
+    notes = "\n".join(deterministic_brief(facts, diff).notes)
+    assert "deps collector could not run its alerts check on widget (HTTP 403)" in notes
+    assert "nothing is known about deps" not in notes
 
 
 def test_deterministic_brief_unknown_collector_still_gets_an_item():
@@ -251,6 +357,54 @@ def test_list_findings_rows_filters_and_wrapping():
     assert "ci:widget" not in tools.list_findings(min_severity="critical")
     assert "ci:sprocket:red:test.yml | high | resolved" in tools.list_findings(status="resolved")
     assert tools.list_findings(collector="nope") == "No findings match."
+
+
+def test_list_findings_folds_a_package_into_one_row_and_expands_on_request():
+    facts, diff, _ = pillow_fleet()
+    tools = TriageTools(facts, diff, FakeGH(), nonce="abc123")
+    out = tools.list_findings()
+    row = (
+        "vulns:widget:PyPI/pillow/* | high | 2 new, 41 persisting |"
+        " pillow 12.3.0: 43 advisories (29 high, 14 medium)"
+    )
+    assert row in out
+    assert "GHSA-0007" not in out
+    assert len(out.splitlines()) < 12
+    assert "pass it as `group`" in out
+    one = tools.list_findings(group="vulns:widget:PyPI/pillow/*")
+    assert one.count("vulns:widget:PyPI/pillow/GHSA-") == 43
+    assert "vulns:widget:PyPI/pillow/GHSA-0000 | high | new" in one
+    assert tools.list_findings(group="vulns:widget:PyPI/pillow") == one
+    assert tools.get_finding("vulns:widget:PyPI/pillow/*").count("GHSA-") >= 43
+    assert tools.list_findings(group="vulns:widget:PyPI/nope/*").startswith("No group")
+    # The opening message uses the same folded rows.
+    message = triage.build_user_message(facts, diff, tools, config())
+    assert row in message and "GHSA-0007" not in message
+    assert "2 open findings (2 high)" in message
+
+
+def test_validate_expands_a_cited_group_id_and_accepts_unread_ids():
+    facts, diff, pillow = pillow_fleet()
+    unread = finding("deps", "widget", "dependabot-config", "low", "No Dependabot config")
+    diff.unread = [unread]
+    data = good_output()
+    data["proposed_issues"] = []
+    data["items"][0]["finding_ids"] = ["vulns:widget:PyPI/pillow/*", "ci:widget:red:ci.yml"]
+    data["items"].append(
+        {
+            "title": "Dependabot config",
+            "severity": "low",
+            "finding_ids": [unread.id],
+            "analysis": "Could not be re-checked.",
+            "action": "Look again tomorrow.",
+        }
+    )
+    brief = validate_agent_output(data, facts, diff)
+    assert brief.items[0].finding_ids == [*(f.id for f in pillow), "ci:widget:red:ci.yml"]
+    assert brief.items[1].finding_ids == [unread.id]
+    assert not any("do not exist" in note or "does not exist" in note for note in brief.notes)
+    # Without the diff the unread id is unknown, as before.
+    assert len(validate_agent_output(data, facts).items) == 1
 
 
 def test_list_findings_refuses_bad_arguments():
@@ -726,6 +880,12 @@ class FakeSystemMessage:
 
 
 @dataclass
+class FakeAssistantMessage:
+    usage: dict[str, Any] | None = None
+    message_id: str | None = None
+
+
+@dataclass
 class FakeResultMessage:
     subtype: str = "success"
     is_error: bool = False
@@ -782,6 +942,7 @@ def install_fake_sdk(monkeypatch, script: list[Any]) -> dict[str, Any]:
 
     module.ClaudeAgentOptions = Options
     module.HookMatcher = Matcher
+    module.AssistantMessage = FakeAssistantMessage
     module.ResultMessage = FakeResultMessage
     module.SystemMessage = FakeSystemMessage
     module.ToolAnnotations = lambda **kwargs: kwargs
@@ -899,7 +1060,9 @@ def test_run_triage_falls_back_when_the_agent_raises(monkeypatch):
     facts, diff = fleet()
     brief = run_triage(facts, diff, config(), FakeGH(), use_agent=True)
     assert brief.mode == "deterministic"
-    assert brief.notes[1] == "The agent brief was not used: RuntimeError: subprocess fell over."
+    assert brief.notes[1].startswith(
+        "The agent brief was not used: RuntimeError: subprocess fell over."
+    )
     assert brief.cost_usd is None and brief.turns == 0
 
 
@@ -958,6 +1121,50 @@ def test_run_triage_falls_back_when_no_result_arrives(monkeypatch):
     facts, diff = fleet()
     brief = run_triage(facts, diff, config(), FakeGH(), use_agent=True)
     assert "the session ended without a result" in brief.notes[1]
+
+
+def test_a_session_that_dies_before_its_result_is_marked_cost_unknown(monkeypatch):
+    spoke = [
+        FakeAssistantMessage({"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 5}, "m1"),
+        # The same API message again, now complete: it replaces, not adds.
+        FakeAssistantMessage({"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 40}, "m1"),
+        FakeAssistantMessage({"input_tokens": 200, "output_tokens": 60}, "m2"),
+    ]
+    install_fake_sdk(monkeypatch, [clean_init(), *spoke, RuntimeError("CLI exited")])
+    facts, diff = fleet()
+    brief = run_triage(facts, diff, config(), FakeGH(), use_agent=True)
+    assert brief.mode == "deterministic"
+    assert brief.cost_unknown is True and brief.cost_usd is None
+    assert (brief.input_tokens, brief.output_tokens, brief.turns) == (1200, 100, 2)
+    assert brief.model == "test-model"
+    assert "Agent attempt cost unknown" in brief.notes[1]
+    assert "at least 1,200 tokens in and 100 out" in brief.notes[1]
+    assert Brief.from_dict(json.loads(json.dumps(brief.to_dict()))).cost_unknown is True
+
+
+def test_the_wall_clock_timeout_keeps_what_was_streamed(monkeypatch):
+    seen = install_fake_sdk(monkeypatch, [])
+    module = sys.modules["claude_agent_sdk"]
+
+    async def stuck(*, prompt, options):
+        yield clean_init()
+        yield FakeAssistantMessage({"input_tokens": 700, "output_tokens": 30}, "m1")
+        await asyncio.sleep(30)
+
+    module.query = stuck
+    monkeypatch.setattr(triage, "AGENT_TIMEOUT_S", 0.05)
+    facts, diff = fleet()
+    brief = run_triage(facts, diff, config(), FakeGH(), use_agent=True)
+    assert "ran past" in brief.notes[1] and "cost unknown" in brief.notes[1]
+    assert brief.cost_unknown is True and (brief.input_tokens, brief.output_tokens) == (700, 30)
+    assert seen == {} or "tools" in seen
+
+
+def test_a_missing_sdk_is_not_an_unknown_cost(monkeypatch):
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    facts, diff = fleet()
+    brief = run_triage(facts, diff, config(), FakeGH(), use_agent=True)
+    assert brief.cost_unknown is False and "cost unknown" not in brief.notes[1]
 
 
 @pytest.mark.parametrize(

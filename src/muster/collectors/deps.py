@@ -25,11 +25,20 @@ Two independent checks per repo, each with one stable finding key.
     top few packages in evidence.
 
 `alerts-disabled` (medium)
-    GitHub answered that Dependabot alerts are turned off for the repo.
+    GitHub answered 403 "Dependabot alerts are disabled for this
+    repository." (the wording the API really uses). This collector is the
+    only one that reports that switch.
 
 When the alerts endpoint answers 403 or 404 for any other reason (the token
-cannot see alerts, the repo is archived), that is reported through ctx.error
-as "could not read", never as a finding and never as "no alerts".
+cannot see alerts, the repo is archived, a rate limit), that is reported
+through ctx.error as "could not read", never as a finding and never as "no
+alerts".
+
+Errors name the check they cover, so a failure of one check does not keep
+the other check's finding from resolving: check="alerts" (which covers the
+keys `alerts` and `alerts-disabled`) when the alerts call failed, and
+check="dependabot-config" when a listing or the config file could not be
+read.
 
 Thresholds (ctx.threshold):
     deps_top_packages   5    packages listed in the alerts finding's evidence
@@ -251,10 +260,17 @@ def _join(items: list[str]) -> str:
     return ", ".join(items[:-1]) + ", and " + items[-1]
 
 
+def _error(ctx: Context, repo: str, message: str, check: str) -> None:
+    try:
+        ctx.error(NAME, repo, message, check=check)
+    except TypeError:  # a Context from before errors could name a check
+        ctx.error(NAME, repo, message)
+
+
 def classify_alerts_error(exc: GHError) -> str:
     """'disabled', 'archived', 'no-access', or 'unknown' for a failed alerts read."""
     message = str(exc).lower()
-    if exc.status == 403 and "disabled" in message:
+    if exc.status == 403 and "dependabot alerts are disabled" in message:
         return "disabled"
     if exc.status == 403 and "archived" in message:
         return "archived"
@@ -339,19 +355,21 @@ def _alerts_finding(ctx: Context, repo: Repo) -> Finding | None:
                 url=f"{ctx.repo_url(repo.name)}/settings/security_analysis",
             )
         if kind == "archived":
-            ctx.error(NAME, repo.name, "Dependabot alerts not read: the repo is archived")
+            _error(ctx, repo.name, "Dependabot alerts not read: the repo is archived", "alerts")
         elif kind == "no-access":
-            ctx.error(
-                NAME,
+            _error(
+                ctx,
                 repo.name,
                 f"Dependabot alerts not read: the token cannot see them (HTTP {exc.status})",
+                "alerts",
             )
         else:
-            ctx.error(
-                NAME,
+            _error(
+                ctx,
                 repo.name,
                 f"Dependabot alerts not read (HTTP {exc.status}), cannot tell whether they "
                 f"are disabled or hidden from the token: {exc}",
+                "alerts",
             )
         return None
 
@@ -387,14 +405,17 @@ def _alerts_finding(ctx: Context, repo: Repo) -> Finding | None:
 
 def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
     findings: list[Finding] = []
-    for label, check in (("config", _config_finding), ("alerts", _alerts_finding)):
+    for label, check, read in (
+        ("config", "dependabot-config", _config_finding),
+        ("alerts", "alerts", _alerts_finding),
+    ):
         try:
-            finding = check(ctx, repo)
+            finding = read(ctx, repo)
         except GHError as exc:
-            ctx.error(NAME, repo.name, f"{label}: {exc}")
+            _error(ctx, repo.name, f"{label}: {exc}", check)
             continue
         except Exception as exc:  # noqa: BLE001 - one odd repo must not lose the rest
-            ctx.error(NAME, repo.name, f"{label}: {type(exc).__name__}: {exc}")
+            _error(ctx, repo.name, f"{label}: {type(exc).__name__}: {exc}", check)
             continue
         if finding is not None:
             findings.append(finding)

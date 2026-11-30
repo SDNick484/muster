@@ -1,8 +1,9 @@
 """ci collector: default-branch workflow health.
 
 For every repo it reads the workflow list and the most recent runs on the
-default branch (two API calls; a few more only when a workflow has no run in
-that window), groups the runs by workflow, and emits:
+default branch (two API calls; one more for each active workflow that has no
+verdict in that window, which only happens when the window is full), groups
+the runs by workflow, and emits:
 
   red:<workflow>       high    The latest completed run of the workflow on the
                                default branch failed. Detail and evidence say
@@ -11,9 +12,11 @@ that window), groups the runs by workflow, and emits:
                                passed only on a re-run attempt, or both failed
                                and passed on the same commit. Medium once the
                                number of such events reaches
-                               `ci_flaky_medium_events`. Not emitted while the
-                               workflow is red; the red finding carries the
-                               flaky evidence instead.
+                               `ci_flaky_medium_events`. Emitted for as long
+                               as the events are inside the look-back window,
+                               whether the workflow is green or red right
+                               now: going red must not make it disappear and
+                               going green must not make it look new.
   disabled:<workflow>  low     GitHub disabled a scheduled workflow because
                                the repo saw no activity for 60 days.
 
@@ -37,10 +40,20 @@ Rules:
     or green and are skipped when looking for the latest verdict.
   - Workflows that are disabled (manually or otherwise) or deleted get no red
     or flaky finding.
-  - A repo with Actions disabled, no workflows, or an API that answers 403 or
-    404 is "not available": no findings and no error. Rate limiting (403 or
-    429 with a rate limit message) and everything else is reported through
-    ctx.error for that repo.
+  - A repo with no workflows, or whose Actions API answers 404, is "not
+    available": no findings and no error.
+  - Everything else that cannot be read is said through ctx.error, never
+    passed off as clean. That includes every 403: rate limits, and "Resource
+    not accessible by personal access token". No 403 wording is treated as
+    "Actions is disabled", because none could be confirmed against the real
+    API (repos with nothing to run answer 200 with empty lists).
+      workflow list unreadable   error for the whole repo
+      runs unreadable            check="red" and check="flaky"; `disabled:`
+                                 findings came from the workflow list and
+                                 still stand
+      one workflow's own look-up check="red:<workflow>" and
+      failed, or was past the    check="flaky:<workflow>", so only that
+      look-up cap                workflow's findings are held as unread
 
 Thresholds (ctx.threshold):
   ci_flaky_days            14   Look-back window for flakiness, in days.
@@ -48,9 +61,10 @@ Thresholds (ctx.threshold):
   ci_flaky_medium_events   4    Flaky events at which the finding is medium.
   ci_runs_window           100  Recent default-branch runs read per repo
                                 (one page, at most 100).
-  ci_max_extra_workflows   4    When the window is full, how many active
-                                workflows absent from it get their own
-                                one-call look-up.
+  ci_max_extra_workflows   20   When the window is full, how many active
+                                workflows without a verdict in it get their
+                                own one-call look-up. The ones past the cap
+                                are reported as unread.
 """
 
 from __future__ import annotations
@@ -82,12 +96,28 @@ def _parse(stamp: Any) -> datetime | None:
 
 
 def _unavailable(exc: GHError) -> bool:
-    """403/404 mean the resource is not there for us; rate limits do not."""
-    if exc.status == 404:
-        return True
-    if exc.status == 403:
-        return "rate limit" not in str(exc).lower()
-    return False
+    """Only 404 says "not there". A 403 says "could not read", whatever its
+    wording, and is never taken for a clean answer."""
+    return exc.status == 404
+
+
+def _describe(exc: GHError) -> str:
+    if exc.status and f"HTTP {exc.status}" not in str(exc):
+        return f"{exc} (HTTP {exc.status})"
+    return str(exc)
+
+
+def _error(ctx: Context, repo: str, message: str, check: str) -> None:
+    try:
+        ctx.error(NAME, repo, message, check=check)
+    except TypeError:  # a Context from before errors could name a check
+        ctx.error(NAME, repo, message)
+
+
+def _unread(ctx: Context, repo: str, message: str, workflow: str | None = None) -> None:
+    """Hold red and flaky findings (of one workflow, or of the repo) as unread."""
+    for kind in ("red", "flaky"):
+        _error(ctx, repo, message, f"{kind}:{workflow}" if workflow else kind)
 
 
 def _items(data: Any, field: str) -> list[dict[str, Any]]:
@@ -207,8 +237,10 @@ def _workflow_findings(
     flaky_days = int(ctx.threshold("ci_flaky_days", 14))
     flaky = _flaky_evidence(decisive, ctx.now - timedelta(days=flaky_days))
     latest = decisive[0]
+    red = _verdict(latest) == "red"
+    findings: list[Finding] = []
 
-    if _verdict(latest) == "red":
+    if red:
         streak = []
         last_green = None
         for run in decisive:
@@ -240,7 +272,7 @@ def _workflow_findings(
         )
         if flaky["events"]:
             detail += f" It was also flaky in the last {flaky_days} days."
-        return [
+        findings.append(
             Finding(
                 collector=NAME,
                 repo=repo.name,
@@ -274,7 +306,7 @@ def _workflow_findings(
                 },
                 url=latest.get("html_url") or workflow.get("html_url"),
             )
-        ]
+        )
 
     if flaky["events"] >= max(1, int(ctx.threshold("ci_flaky_min_events", 1))):
         parts = []
@@ -289,7 +321,7 @@ def _workflow_findings(
                 f"and passed (on {', '.join(passed_on)})"
             )
         medium_at = int(ctx.threshold("ci_flaky_medium_events", 4))
-        return [
+        findings.append(
             Finding(
                 collector=NAME,
                 repo=repo.name,
@@ -298,7 +330,13 @@ def _workflow_findings(
                 title=f"Workflow {name} is flaky on {branch}",
                 detail=(
                     f"In the last {flaky_days} days on {branch}: {' and '.join(parts)}. "
-                    "The workflow is green now, but its result does not depend only on the code."
+                    + (
+                        "The workflow is failing now as well, which the red finding covers; "
+                        "this one is about its result not depending only on the code."
+                        if red
+                        else "The workflow is green now, but its result does not depend only "
+                        "on the code."
+                    )
                 ),
                 evidence={
                     "workflow": key,
@@ -309,8 +347,8 @@ def _workflow_findings(
                 },
                 url=workflow.get("html_url"),
             )
-        ]
-    return []
+        )
+    return findings
 
 
 def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
@@ -363,9 +401,9 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
     try:
         runs = _items(ctx.gh.repo_get(repo.name, "actions/runs", params), "workflow_runs")
     except GHError as exc:
-        if _unavailable(exc):
-            return findings
-        raise
+        if not _unavailable(exc):
+            _unread(ctx, repo.name, f"could not read workflow runs: {_describe(exc)}")
+        return findings
 
     window_full = len(runs) >= window
     grouped: dict[Any, list[dict[str, Any]]] = {}
@@ -375,11 +413,28 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
         grouped.setdefault(run.get("workflow_id"), []).append(run)
 
     # A busy workflow can push a quiet one (a weekly schedule, a release job)
-    # out of the window entirely. Look those up one by one, within a cap.
+    # out of the window, or leave only its still-running run in it. Those get
+    # their own look-up. Past the cap, or when the look-up fails, the workflow
+    # is unread: saying nothing would resolve its red finding.
     complete: set[Any] = set()
+    unread: set[Any] = set()
     if window_full:
-        missing = [wid for wid in active if wid not in grouped]
-        for wid in missing[: max(0, int(ctx.threshold("ci_max_extra_workflows", 4)))]:
+        missing = [
+            wid
+            for wid in active
+            if not any(_verdict(run) is not None for run in grouped.get(wid, []))
+        ]
+        cap = max(0, int(ctx.threshold("ci_max_extra_workflows", 20)))
+        for wid in missing[cap:]:
+            unread.add(wid)
+            _unread(
+                ctx,
+                repo.name,
+                f"workflow {_workflow_key(active[wid])} has no verdict in the last {window} "
+                f"runs and was past the cap of {cap} extra look-ups",
+                _workflow_key(active[wid]),
+            )
+        for wid in missing[:cap]:
             try:
                 extra = _items(
                     ctx.gh.repo_get(
@@ -394,14 +449,23 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
                     "workflow_runs",
                 )
             except GHError as exc:
-                if _unavailable(exc):
-                    continue
-                raise
+                unread.add(wid)
+                if not _unavailable(exc):  # 404: the workflow went away meanwhile
+                    _unread(
+                        ctx,
+                        repo.name,
+                        f"could not read the runs of workflow {_workflow_key(active[wid])}: "
+                        f"{_describe(exc)}",
+                        _workflow_key(active[wid]),
+                    )
+                continue
             grouped[wid] = [run for run in extra if run.get("event") not in _PR_EVENTS]
             if len(extra) < 30:
                 complete.add(wid)
 
     for wid, workflow in active.items():
+        if wid in unread:
+            continue
         history_complete = (not window_full) or wid in complete
         findings.extend(
             _workflow_findings(ctx, repo, workflow, grouped.get(wid, []), history_complete)
