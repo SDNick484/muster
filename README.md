@@ -1,0 +1,110 @@
+# muster
+
+A nightly roll call for a fleet of GitHub repos.
+
+If you maintain a few dozen small repos, the things that go wrong are quiet:
+a lockfile pins a package with a critical advisory, a scheduled CI job has
+been red for three weeks, a workflow runs a third-party action from a branch,
+a green pull request sits unmerged. `muster` reads every repo each night,
+keeps track of what is new and what got fixed, and writes one brief that says
+what to do first.
+
+```
+collect   read-only collectors -> facts                 no model, no writes
+record    facts -> SQLite -> new / still open / resolved / could not check
+triage    a budget-capped agent with six read-only tools writes the brief
+report    Markdown and one self-contained HTML file
+file      drafted "Prompt: ..." issues -> GitHub        only when you say --yes
+```
+
+## What it checks
+
+| Collector | Looks for |
+|---|---|
+| `ci` | Default-branch workflows whose latest run failed and how long they have been red, flaky workflows, and scheduled workflows GitHub disabled for inactivity. |
+| `backlog` | Pull requests that are green and just waiting for a merge, stale pull requests, Dependabot pull requests piling up, and the open `Prompt:` issue queue. |
+| `deps` | Missing or incomplete Dependabot config, open Dependabot alerts, and alerts switched off. |
+| `vulns` | Pinned dependencies in `uv.lock`, `requirements*.txt`, `package-lock.json`, and `Cargo.lock`, checked against [OSV](https://osv.dev). Repos with nothing pinned are reported as not checked, never as clean. |
+| `actions` | Third-party actions not pinned to a commit SHA, missing `permissions:`, `pull_request_target` with a checkout of the PR head, secrets or untrusted event text interpolated into `run:`, and README claims ("we run pip-audit in CI") that no workflow backs up. |
+| `settings` | Unprotected default branches, secret scanning and push protection off on public repos, open secret scanning alerts, and missing licenses. |
+
+## Install
+
+```sh
+git clone https://github.com/OWNER/muster && cd muster
+python -m venv .venv
+.venv/bin/pip install -e ".[agent]"
+cp config.example.yaml muster.yaml
+vim muster.yaml            # set owner:
+```
+
+It needs the [`gh`](https://cli.github.com) CLI, logged in as someone who can
+read the repos. The `agent` extra pulls in the Claude Agent SDK; without it
+(or with `--no-agent`) you get a complete brief with templated advice.
+
+## Use
+
+```sh
+muster run                 # collect, record, triage, write the brief
+muster run --no-agent      # same, no model
+muster run --only vulns --repo widget    # a partial look; does not touch history
+muster report              # re-render the last run
+muster file                # show the issues the agent drafted
+muster file --yes          # create them
+muster spend               # what the agent has cost this month
+```
+
+Output lands in `state/` (configurable): `latest.md`, `latest.html`, dated
+copies under `briefs/`, `facts.json`, `brief.json`, and `state.db`.
+
+## The agent
+
+The triage stage is a [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview)
+session. Its job is to turn a couple of hundred raw findings into about seven
+items: group the same problem across repos, read the files and CI output
+behind a finding before explaining it, say what can wait, and draft
+self-contained `Prompt: ...` issues for the things worth a coding agent's time.
+
+It authenticates with `ANTHROPIC_API_KEY` if one is set, otherwise with a
+logged-in Claude Code CLI. Each run is capped by `run_budget_usd`, and every
+run's cost goes into a ledger so the brief shows month to date against
+`monthly_budget_usd`. On a fleet of 45 repos a run costs about a quarter of a
+dollar on Sonnet. If the agent fails for any reason, you still get the
+deterministic brief, with a note saying why.
+
+## Trust
+
+Everything `muster` reads from a repo is treated as hostile: pull request
+titles, CI logs, README text, file contents.
+
+- GitHub access goes through one wrapper that can only issue `GET` requests
+  for one owner.
+- OSV is sent package name, ecosystem, and version. Nothing else.
+- The agent has no shell, no file access, no web access, and no write tools.
+  It gets six read-only tools scoped to the fleet and returns a
+  schema-validated brief. It runs in an empty directory with none of your
+  Claude Code settings, skills, or MCP servers loaded. A successful prompt
+  injection can make the brief wrong; it cannot make anything happen. The
+  brief always shows the raw finding list beside the agent's analysis.
+- Filing issues is a separate command that prints what it will create, skips
+  anything already filed, and strips mentions so a drafted issue cannot ping
+  anyone.
+- Config, state, and briefs name your repos, including private ones. They are
+  git-ignored here. If you automate this, keep it in a private repo.
+
+## Run it nightly
+
+`.github/workflows/nightly.yml` is a starting point: copy it into a private
+repo beside your `muster.yaml`, add a read-only fine-grained token and an API
+key as secrets, and the brief shows up as the job summary and an artifact each
+morning. Or run `muster run` from cron on any machine with `gh` and a Claude
+Code login.
+
+## Design
+
+[docs/DESIGN.md](docs/DESIGN.md) has the data contract, the rule for when a
+finding counts as resolved, and what each stage may and may not do.
+
+## License
+
+MIT
