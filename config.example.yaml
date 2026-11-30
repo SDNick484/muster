@@ -1,0 +1,28 @@
+# Copy to muster.yaml (git-ignored). Only `owner` is required.
+owner: octo
+
+# Repo selection. With `include` empty, every repo the owner has is checked,
+# minus forks, archived repos, and anything untouched for a year.
+include: []
+exclude: []
+include_forks: false
+include_archived: false
+pushed_within_days: 365
+
+# Collectors to run. Default is all six.
+collectors: [ci, backlog, deps, vulns, actions, settings]
+workers: 8
+
+# Per-collector thresholds. Each collector's module docstring lists the
+# names it reads and their defaults.
+thresholds: {}
+
+# Triage agent. Needs the `agent` extra and either ANTHROPIC_API_KEY or a
+# logged-in Claude Code CLI. `muster run --no-agent` skips it entirely.
+model: claude-sonnet-5-5
+max_turns: 40
+run_budget_usd: 1.50
+monthly_budget_usd: 100.0
+
+# Facts, briefs, and state.db land here. Names real repos; keep it untracked.
+state_dir: state

@@ -9,22 +9,22 @@ import httpx
 
 from muster import collectors
 from muster.config import Config
-from muster.gh import GH
+from muster.gh import GH, GHError
 from muster.models import Facts, Finding, Repo, severity_rank
 
 
 def discover_repos(gh: GH, config: Config, now: datetime) -> list[Repo]:
     """List the owner's repos and apply the selection rules from config."""
     raw = gh.get_paged(f"users/{gh.owner}/repos", {"type": "owner", "sort": "pushed"}, limit=1000)
-    if any(r.get("private") for r in raw) is False:
+    if not any(r.get("private") for r in raw):
         # users/{owner}/repos never returns private repos. If the token
         # belongs to the owner, user/repos does.
         try:
             mine = gh.get_paged("user/repos", {"affiliation": "owner", "sort": "pushed"}, limit=1000)
-            if mine and all(r["owner"]["login"].lower() == gh.owner.lower() for r in mine):
-                raw = mine
-        except Exception:  # noqa: BLE001 - a token for someone else is fine
-            pass
+        except GHError:
+            mine = []  # a token that cannot list its own repos sees public ones only
+        if mine and all(r["owner"]["login"].lower() == gh.owner.lower() for r in mine):
+            raw = mine
 
     cutoff = None
     if config.pushed_within_days > 0:
@@ -42,7 +42,7 @@ def discover_repos(gh: GH, config: Config, now: datetime) -> list[Repo]:
         if item.get("archived") and not config.include_archived:
             continue
         pushed = item.get("pushed_at")
-        if cutoff and pushed and datetime.fromisoformat(pushed.replace("Z", "+00:00")) < cutoff:
+        if cutoff and pushed and datetime.fromisoformat(pushed) < cutoff:
             continue
         repos.append(
             Repo(
@@ -84,7 +84,9 @@ def run_collectors(
 
     findings: list[Finding] = []
     try:
-        with ThreadPoolExecutor(max_workers=max(1, min(config.workers, 16))) as pool:
+        # Each collector fans out across repos with its own pool of
+        # config.workers, so only a few collectors run side by side.
+        with ThreadPoolExecutor(max_workers=3) as pool:
             for result in pool.map(one, config.collectors):
                 findings.extend(result)
     finally:
@@ -97,6 +99,12 @@ def run_collectors(
         kept = by_id.get(finding.id)
         if kept is None or severity_rank(finding.severity) > severity_rank(kept.severity):
             by_id[finding.id] = finding
+
+    # deps and settings both notice the Dependabot alerts switch being off.
+    # Keep the deps finding (it says what is lost) and drop the echo.
+    for finding in list(by_id.values()):
+        if finding.collector == "deps" and finding.key == "alerts-disabled":
+            by_id.pop(f"settings:{finding.repo}:vulnerability-alerts-off", None)
 
     return Facts(
         generated_at=now.isoformat(timespec="seconds"),

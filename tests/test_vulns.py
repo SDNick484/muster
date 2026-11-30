@@ -1,0 +1,951 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+
+from muster.collectors import Context, vulns
+from muster.config import Config
+from muster.gh import GHError
+from muster.models import Repo
+from muster.testing import FakeGH
+
+NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+UV_LOCK = """\
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "widget"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "flask" },
+]
+
+[package.optional-dependencies]
+images = [
+    { name = "pillow" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "flask"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "jinja2" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/flask-3.0.0.tar.gz", hash = "sha256:aa" }
+
+[[package]]
+name = "Jinja2"
+version = "3.1.2"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pillow"
+version = "10.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.2.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "internal-tools"
+version = "2.0.0"
+source = { registry = "https://packages.example.com/simple" }
+
+[[package]]
+name = "forked-lib"
+version = "1.0.0"
+source = { git = "https://example.com/forked-lib?rev=abc#abc" }
+
+[[package]]
+name = "sibling"
+version = "0.3.0"
+source = { directory = "../sibling" }
+"""
+
+REQUIREMENTS = """\
+# pinned by hand
+-r requirements/base.txt
+--extra-index-url https://example.com/simple
+Flask==3.0.0
+requests[security,socks]==2.31.0 ; python_version >= "3.8"  # why not
+urllib3==1.26.5 \\
+    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\
+    --hash=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+zope.interface===6.0
+gunicorn>=21
+django==4.2.*
+-e ./local-package
+other @ https://example.com/other-1.0.tar.gz
+git+https://example.com/thing.git@v1#egg=thing
+"""
+
+PACKAGE_LOCK_V3 = json.dumps(
+    {
+        "name": "widget-ui",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": True,
+        "packages": {
+            "": {
+                "name": "widget-ui",
+                "version": "1.0.0",
+                "dependencies": {"express": "^4.18.0"},
+                "devDependencies": {"vitest": "^2.0.0"},
+            },
+            "node_modules/express": {
+                "version": "4.18.2",
+                "resolved": "https://registry.npmjs.org/express/-/express-4.18.2.tgz",
+                "integrity": "sha512-aa",
+            },
+            "node_modules/qs": {
+                "version": "6.11.0",
+                "resolved": "https://registry.npmjs.org/qs/-/qs-6.11.0.tgz",
+            },
+            "node_modules/express/node_modules/qs": {
+                "version": "6.5.0",
+                "resolved": "https://registry.npmjs.org/qs/-/qs-6.5.0.tgz",
+            },
+            "node_modules/vitest": {
+                "version": "2.1.9",
+                "resolved": "https://registry.npmjs.org/vitest/-/vitest-2.1.9.tgz",
+                "dev": True,
+            },
+            "node_modules/@vitest/mocker": {
+                "version": "2.1.9",
+                "resolved": "https://registry.npmjs.org/@vitest/mocker/-/mocker-2.1.9.tgz",
+                "dev": True,
+            },
+            "node_modules/private-thing": {
+                "version": "1.0.0",
+                "resolved": "https://npm.example.com/private-thing/-/private-thing-1.0.0.tgz",
+            },
+            "node_modules/linked": {"resolved": "packages/linked", "link": True},
+            "packages/linked": {"name": "linked", "version": "0.0.1"},
+            "node_modules/from-git": {
+                "version": "git+ssh://git@example.com/x/from-git.git#abcdef",
+                "resolved": "git+ssh://git@example.com/x/from-git.git#abcdef",
+            },
+        },
+    }
+)
+
+PACKAGE_LOCK_V1 = json.dumps(
+    {
+        "name": "widget-ui",
+        "version": "1.0.0",
+        "lockfileVersion": 1,
+        "dependencies": {
+            "express": {
+                "version": "4.17.1",
+                "resolved": "https://registry.npmjs.org/express/-/express-4.17.1.tgz",
+                "requires": {"qs": "6.7.0"},
+                "dependencies": {
+                    "qs": {
+                        "version": "6.7.0",
+                        "resolved": "https://registry.npmjs.org/qs/-/qs-6.7.0.tgz",
+                    }
+                },
+            },
+            "mocha": {
+                "version": "9.0.0",
+                "resolved": "https://registry.npmjs.org/mocha/-/mocha-9.0.0.tgz",
+                "dev": True,
+            },
+            "from-github": {"version": "github:example/from-github#abc", "from": "github:x"},
+        },
+    }
+)
+
+CARGO_LOCK = """\
+# This file is automatically @generated by Cargo.
+version = 3
+
+[[package]]
+name = "widget"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "time 0.1.45",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.190"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa"
+
+[[package]]
+name = "time"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "libc"
+version = "0.2.150"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "patched"
+version = "0.9.0"
+source = "git+https://example.com/patched?branch=main#0123abc"
+"""
+
+
+def advisory(vuln_id, package, ecosystem="PyPI", **extra):
+    data = {
+        "id": vuln_id,
+        "summary": f"{package} does something bad",
+        "affected": [
+            {
+                "package": {"name": package, "ecosystem": ecosystem},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}],
+            }
+        ],
+    }
+    data.update(extra)
+    return data
+
+
+def with_fixes(data, *fixed):
+    events = [{"introduced": "0"}]
+    for version in fixed:
+        events.append({"fixed": version})
+    data["affected"][0]["ranges"][0]["events"] = events
+    return data
+
+
+class FakeOSV:
+    """OSV behind httpx.MockTransport. Records every request it sees."""
+
+    def __init__(self, vulnerable=None, advisories=None, fail=False):
+        self.vulnerable = vulnerable or {}  # (ecosystem, name, version) -> [ids]
+        self.advisories = advisories or {}  # id -> advisory json
+        self.fail = fail
+        self.requests: list[httpx.Request] = []
+        self.queries: list[dict] = []
+        self.detail_calls: list[str] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.fail:
+            raise httpx.ConnectError("no route to host", request=request)
+        if request.url.path == "/v1/querybatch":
+            assert request.method == "POST"
+            queries = json.loads(request.content)["queries"]
+            self.queries.extend(queries)
+            results = []
+            for query in queries:
+                key = (query["package"]["ecosystem"], query["package"]["name"], query["version"])
+                ids = self.vulnerable.get(key, [])
+                results.append({"vulns": [{"id": i, "modified": "2026-01-01"} for i in ids]})
+            return httpx.Response(200, json={"results": results})
+        assert request.method == "GET"
+        vuln_id = request.url.path.removeprefix("/v1/vulns/")
+        self.detail_calls.append(vuln_id)
+        if vuln_id not in self.advisories:
+            return httpx.Response(404, json={"code": 5, "message": "Bug not found."})
+        return httpx.Response(200, json=self.advisories[vuln_id])
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(self.handler))
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr(vulns, "OSV_RETRY_DELAY", 0)
+
+
+def run(files, osv=None, repos=("widget",), thresholds=None, gh=None):
+    osv = osv or FakeOSV()
+    gh = gh or FakeGH(files=files)
+    config = Config(owner="octo", workers=2, thresholds=thresholds or {})
+    with osv.client() as http:
+        ctx = Context(gh=gh, config=config, repos=[Repo(name=n) for n in repos], now=NOW, http=http)
+        findings = vulns.collect(ctx)
+    return findings, ctx, osv, gh
+
+
+def pins(parsed):
+    return {(p.name, p.version): p for p in parsed}
+
+
+# -- lockfile parsers --------------------------------------------------------------
+
+
+def test_parse_uv_lock_keeps_only_public_registry_packages():
+    parsed = pins(vulns.parse_uv_lock(UV_LOCK))
+    assert set(parsed) == {
+        ("flask", "3.0.0"),
+        ("jinja2", "3.1.2"),
+        ("pillow", "10.0.0"),
+        ("pytest", "8.2.0"),
+    }
+    assert all(p.ecosystem == "PyPI" for p in parsed.values())
+    assert parsed[("flask", "3.0.0")].direct is True
+    assert parsed[("jinja2", "3.1.2")].direct is False
+    assert parsed[("pillow", "10.0.0")].direct is True
+    assert parsed[("pillow", "10.0.0")].dev is False
+    assert parsed[("pytest", "8.2.0")].dev is True
+
+
+def test_parse_uv_lock_bad_toml():
+    with pytest.raises(ValueError, match="TOML"):
+        vulns.parse_uv_lock("[[package]\nname = ")
+
+
+def test_parse_requirements_handles_extras_markers_hashes_and_comments():
+    parsed = vulns.parse_requirements(REQUIREMENTS)
+    assert {(p.name, p.version) for p in parsed.pins} == {
+        ("flask", "3.0.0"),
+        ("requests", "2.31.0"),
+        ("urllib3", "1.26.5"),
+        ("zope-interface", "6.0"),
+    }
+    assert parsed.includes == ["requirements/base.txt"]
+    assert parsed.declared == 8
+    assert parsed.private_index is False
+    assert all(p.direct is None for p in parsed.pins)
+
+
+def test_parse_requirements_private_index_sends_nothing():
+    parsed = vulns.parse_requirements("--index-url https://pkgs.example.com/simple\nflask==3.0.0\n")
+    assert parsed.private_index is True
+    assert parsed.pins == []
+    public = vulns.parse_requirements("-i https://pypi.org/simple\nflask==3.0.0\n")
+    assert [p.name for p in public.pins] == ["flask"]
+
+
+def test_parse_package_lock_v3():
+    parsed = pins(vulns.parse_package_lock(PACKAGE_LOCK_V3))
+    assert set(parsed) == {
+        ("express", "4.18.2"),
+        ("qs", "6.11.0"),
+        ("qs", "6.5.0"),
+        ("vitest", "2.1.9"),
+        ("@vitest/mocker", "2.1.9"),
+    }
+    assert all(p.ecosystem == "npm" for p in parsed.values())
+    assert parsed[("express", "4.18.2")].direct is True
+    assert parsed[("qs", "6.11.0")].direct is False
+    assert parsed[("vitest", "2.1.9")].direct is True
+    assert parsed[("vitest", "2.1.9")].dev is True
+    assert parsed[("@vitest/mocker", "2.1.9")].dev is True
+    assert parsed[("express", "4.18.2")].dev is False
+
+
+def test_parse_package_lock_v1_walks_nested_dependencies():
+    parsed = pins(vulns.parse_package_lock(PACKAGE_LOCK_V1))
+    assert set(parsed) == {("express", "4.17.1"), ("qs", "6.7.0"), ("mocha", "9.0.0")}
+    assert parsed[("express", "4.17.1")].direct is None
+    assert parsed[("mocha", "9.0.0")].dev is True
+
+
+def test_parse_package_lock_bad_json():
+    with pytest.raises(ValueError, match="JSON"):
+        vulns.parse_package_lock("{nope")
+
+
+def test_parse_cargo_lock():
+    parsed = pins(vulns.parse_cargo_lock(CARGO_LOCK))
+    assert set(parsed) == {("serde", "1.0.190"), ("time", "0.1.45"), ("libc", "0.2.150")}
+    assert all(p.ecosystem == "crates.io" for p in parsed.values())
+    assert parsed[("serde", "1.0.190")].direct is True
+    assert parsed[("time", "0.1.45")].direct is True
+    assert parsed[("libc", "0.2.150")].direct is False
+
+
+# -- severity and aliases -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("vector", "score"),
+    [
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1),
+        ("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", 7.5),
+        ("CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N", 1.8),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0),
+    ],
+)
+def test_cvss3_base_score(vector, score):
+    assert vulns.cvss3_base_score(vector) == score
+
+
+def test_cvss3_base_score_ignores_other_versions():
+    assert vulns.cvss3_base_score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H") is None
+    assert vulns.cvss3_base_score("AV:N/AC:L/Au:N/C:P/I:P/A:P") is None
+    assert vulns.cvss3_base_score("CVSS:3.1/AV:N/AC:L") is None
+
+
+def test_severity_mapping_prefers_the_advisory_label():
+    cvss_high = [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}]
+    labelled = {
+        "id": "GHSA-x",
+        "database_specific": {"severity": "MODERATE"},
+        "severity": cvss_high,
+    }
+    assert vulns.advisory_severity([labelled]) == ("medium", "advisory", 7.5)
+    assert vulns.advisory_severity([{"id": "PYSEC-1", "severity": cvss_high}]) == (
+        "high",
+        "cvss",
+        7.5,
+    )
+    for label, expected in [("LOW", "low"), ("HIGH", "high"), ("CRITICAL", "critical")]:
+        got = vulns.advisory_severity([{"database_specific": {"severity": label}}])
+        assert got[:2] == (expected, "advisory")
+    assert vulns.advisory_severity([{"id": "PYSEC-2"}]) == ("medium", "default", None)
+    assert vulns.advisory_severity([{"id": "MAL-2026-1"}])[:2] == ("critical", "malicious-package")
+    v4_only = [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H"}]
+    assert vulns.advisory_severity([{"id": "X-1", "severity": v4_only}])[:2] == (
+        "medium",
+        "default",
+    )
+
+
+def test_severity_from_score_bands():
+    assert [vulns.severity_from_score(s) for s in (0.0, 3.9, 4.0, 6.9, 7.0, 8.9, 9.0, 10.0)] == [
+        "low",
+        "low",
+        "medium",
+        "medium",
+        "high",
+        "high",
+        "critical",
+        "critical",
+    ]
+
+
+def test_group_aliases_collapses_and_picks_ghsa_first():
+    details = {
+        "PYSEC-2024-1": {"id": "PYSEC-2024-1", "aliases": ["CVE-2024-1111", "GHSA-aaaa-bbbb-cccc"]},
+        "GHSA-aaaa-bbbb-cccc": {"id": "GHSA-aaaa-bbbb-cccc", "aliases": ["CVE-2024-1111"]},
+        "PYSEC-2024-9": {"id": "PYSEC-2024-9", "aliases": ["CVE-2024-9999"]},
+        "RUSTSEC-2024-0001": {"id": "RUSTSEC-2024-0001"},
+    }
+    groups = vulns.group_aliases(sorted(details), details)
+    assert groups == [
+        ("CVE-2024-9999", ["PYSEC-2024-9"], ["PYSEC-2024-9"]),
+        (
+            "GHSA-aaaa-bbbb-cccc",
+            ["GHSA-aaaa-bbbb-cccc", "PYSEC-2024-1"],
+            ["CVE-2024-1111", "PYSEC-2024-1"],
+        ),
+        ("RUSTSEC-2024-0001", ["RUSTSEC-2024-0001"], []),
+    ]
+
+
+def test_canonical_id_is_the_ghsa_alias_even_when_osv_only_returned_pysec():
+    # The key must not move on the night the GHSA record starts matching too.
+    details = {"PYSEC-2024-1": {"aliases": ["GHSA-aaaa-bbbb-cccc", "CVE-2024-1111"]}}
+    assert vulns.group_aliases(["PYSEC-2024-1"], details)[0][0] == "GHSA-aaaa-bbbb-cccc"
+
+
+def test_fixed_versions_only_above_installed_and_only_this_package():
+    data = {
+        "affected": [
+            {
+                "package": {"name": "Jinja2", "ecosystem": "PyPI"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.11.3"}]},
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "3.0"}, {"fixed": "3.1.5"}]},
+                    {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "deadbeef"}]},
+                ],
+            },
+            {
+                "package": {"name": "other", "ecosystem": "PyPI"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"fixed": "9.9.9"}]}],
+            },
+        ]
+    }
+    assert vulns.fixed_versions([data], "PyPI", "jinja2", ["3.1.2"]) == ["3.1.5"]
+    assert vulns.fixed_versions([data], "PyPI", "jinja2", ["2.0"]) == ["2.11.3", "3.1.5"]
+
+
+def test_lowest_version_with_every_fix_respects_release_lines():
+    lowest = vulns.lowest_version_with_every_fix
+    assert lowest([["13.0.0"], ["13.0.0"]]) == "13.0.0"
+    assert lowest([["6.4.2", "7.3.2"], ["6.4.4", "7.3.7"], ["6.4.3", "7.3.5"]]) == "6.4.4"
+    # 7.0.1 fixes the first, but the second is only fixed from 7.3.2 on that line.
+    assert lowest([["7.0.1"], ["6.4.2", "7.3.2"]]) == "7.3.2"
+    assert lowest([["1.2.3"], ["not-a-version"]]) is None
+
+
+# -- the collector ------------------------------------------------------------------
+
+
+def test_one_finding_per_package_and_advisory_with_evidence():
+    files = {("widget", "uv.lock"): UV_LOCK, ("widget", "pyproject.toml"): "[project]\n"}
+    osv = FakeOSV(
+        vulnerable={("PyPI", "jinja2", "3.1.2"): ["GHSA-h5c8-rqwp-cp95", "PYSEC-2024-5"]},
+        advisories={
+            "GHSA-h5c8-rqwp-cp95": with_fixes(
+                advisory(
+                    "GHSA-h5c8-rqwp-cp95",
+                    "jinja2",
+                    summary="Jinja vulnerable to HTML attribute injection",
+                    aliases=["CVE-2024-22195"],
+                    database_specific={"severity": "MODERATE"},
+                ),
+                "3.1.3",
+            ),
+            "PYSEC-2024-5": with_fixes(
+                advisory("PYSEC-2024-5", "jinja2", aliases=["CVE-2024-22195"]), "3.1.3"
+            ),
+        },
+    )
+    findings, ctx, _, gh = run(files, osv)
+    assert not ctx.errors
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.id == "vulns:widget:PyPI/jinja2/GHSA-h5c8-rqwp-cp95"
+    assert finding.severity == "medium"
+    assert finding.title == (
+        "jinja2 3.1.2: Jinja vulnerable to HTML attribute injection (GHSA-h5c8-rqwp-cp95)"
+    )
+    assert finding.url == "https://github.com/advisories/GHSA-h5c8-rqwp-cp95"
+    assert finding.evidence == {
+        "package": "jinja2",
+        "ecosystem": "PyPI",
+        "lockfiles": ["uv.lock"],
+        "dependency": "transitive",
+        "dev": False,
+        "advisory": "GHSA-h5c8-rqwp-cp95",
+        "installed": ["3.1.2"],
+        "fixed": ["3.1.3"],
+        "aliases": ["CVE-2024-22195", "PYSEC-2024-5"],
+        "osv_ids": ["GHSA-h5c8-rqwp-cp95", "PYSEC-2024-5"],
+        "summary": "Jinja vulnerable to HTML attribute injection",
+        "severity_source": "advisory",
+    }
+    assert "transitive dependency" in finding.detail
+    assert "Fixed in 3.1.3" in finding.detail
+    # uv.lock pins the ecosystem, so pyproject.toml is never fetched.
+    assert [c for c in gh.calls if c[0] == "file"] == [("file", "widget:uv.lock", None)]
+
+
+def test_fleet_wide_dedup_asks_osv_once_per_package():
+    files = {
+        ("widget", "requirements.txt"): "flask==3.0.0\nrequests==2.31.0\n",
+        ("gadget", "requirements.txt"): "Flask==3.0.0\nidna==3.6\n",
+    }
+    osv = FakeOSV(
+        vulnerable={("PyPI", "flask", "3.0.0"): ["GHSA-m2qf-hxjv-5gpq"]},
+        advisories={
+            "GHSA-m2qf-hxjv-5gpq": advisory(
+                "GHSA-m2qf-hxjv-5gpq", "flask", database_specific={"severity": "HIGH"}
+            )
+        },
+    )
+    findings, ctx, _, _ = run(files, osv, repos=("widget", "gadget"))
+    assert not ctx.errors
+    assert sorted(q["package"]["name"] for q in osv.queries) == ["flask", "idna", "requests"]
+    assert [q for q in osv.queries if q["package"]["name"] == "flask"] == [
+        {"package": {"name": "flask", "ecosystem": "PyPI"}, "version": "3.0.0"}
+    ]
+    assert osv.detail_calls == ["GHSA-m2qf-hxjv-5gpq"]
+    assert len([r for r in osv.requests if r.method == "POST"]) == 1
+    assert sorted(f.id for f in findings) == [
+        "vulns:gadget:PyPI/flask/GHSA-m2qf-hxjv-5gpq",
+        "vulns:widget:PyPI/flask/GHSA-m2qf-hxjv-5gpq",
+    ]
+    assert {f.severity for f in findings} == {"high"}
+    assert findings[0].evidence["dependency"] == "unknown"
+
+
+def test_osv_requests_never_name_the_owner_or_a_repo():
+    files = {
+        ("widget", "uv.lock"): UV_LOCK,
+        ("widget", "frontend/package-lock.json"): PACKAGE_LOCK_V3,
+        # gadget pins a package that is named like a sibling repo.
+        ("gadget", "requirements.txt"): "widget==0.1.0\nflask==3.0.0\nGadget==1.0\n",
+        ("gadget", "Cargo.lock"): CARGO_LOCK,
+    }
+    osv = FakeOSV(
+        vulnerable={("PyPI", "flask", "3.0.0"): ["PYSEC-2024-77"]},
+        advisories={"PYSEC-2024-77": advisory("PYSEC-2024-77", "flask")},
+    )
+    findings, ctx, _, _ = run(files, osv, repos=("widget", "gadget"))
+    assert not ctx.errors
+    assert findings
+    assert len(osv.requests) >= 2
+    for request in osv.requests:
+        text = " ".join(
+            [str(request.url), request.content.decode(), json.dumps(dict(request.headers))]
+        ).lower()
+        for secret in ("octo", "widget", "gadget"):
+            assert secret not in text
+        assert request.url.host == "api.osv.dev"
+    for query in osv.queries:
+        assert set(query) == {"package", "version"}
+        assert set(query["package"]) == {"name", "ecosystem"}
+    asked = {(q["package"]["ecosystem"], q["package"]["name"]) for q in osv.queries}
+    assert ("npm", "express") in asked
+    assert ("crates.io", "serde") in asked
+    assert ("npm", "private-thing") not in asked
+    assert ("PyPI", "internal-tools") not in asked
+
+
+def test_batches_of_a_thousand(monkeypatch):
+    monkeypatch.setattr(vulns, "OSV_BATCH_SIZE", 2)
+    files = {("widget", "requirements.txt"): "a==1\nb==1\nc==1\nd==1\ne==1\n"}
+    _, ctx, osv, _ = run(files)
+    assert not ctx.errors
+    assert len([r for r in osv.requests if r.method == "POST"]) == 3
+    assert len(osv.queries) == 5
+
+
+def test_alias_collapsing_across_databases_gives_one_finding_with_worst_label():
+    files = {("widget", "requirements.txt"): "urllib3==1.26.5\n"}
+    cvss = [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]
+    osv = FakeOSV(
+        vulnerable={("PyPI", "urllib3", "1.26.5"): ["PYSEC-2023-212", "GHSA-g4mx-q9vg-27p4"]},
+        advisories={
+            "PYSEC-2023-212": advisory(
+                "PYSEC-2023-212", "urllib3", aliases=["CVE-2023-45803"], severity=cvss
+            ),
+            "GHSA-g4mx-q9vg-27p4": advisory(
+                "GHSA-g4mx-q9vg-27p4",
+                "urllib3",
+                aliases=["CVE-2023-45803"],
+                database_specific={"severity": "MODERATE"},
+            ),
+        },
+    )
+    findings, _, _, _ = run(files, osv)
+    assert [f.key for f in findings] == ["PyPI/urllib3/GHSA-g4mx-q9vg-27p4"]
+    assert findings[0].severity == "medium"
+    assert findings[0].evidence["aliases"] == ["CVE-2023-45803", "PYSEC-2023-212"]
+    assert findings[0].evidence["cvss_score"] == 9.8
+    assert "Also known as CVE-2023-45803" in findings[0].detail
+
+
+def test_cvss_only_advisory_and_missing_detail():
+    files = {("widget", "Cargo.lock"): CARGO_LOCK}
+    cvss = [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"}]
+    osv = FakeOSV(
+        vulnerable={("crates.io", "time", "0.1.45"): ["RUSTSEC-2020-0071", "RUSTSEC-2099-0001"]},
+        advisories={
+            "RUSTSEC-2020-0071": with_fixes(
+                advisory(
+                    "RUSTSEC-2020-0071",
+                    "time",
+                    ecosystem="crates.io",
+                    aliases=["CVE-2020-26235", "GHSA-wcg3-cvx6-7396"],
+                    severity=cvss,
+                ),
+                "0.2.23",
+            )
+        },
+    )
+    findings, ctx, _, _ = run(files, osv)
+    assert not ctx.errors
+    by_key = {f.key: f for f in findings}
+    assert set(by_key) == {
+        "crates.io/time/GHSA-wcg3-cvx6-7396",
+        "crates.io/time/RUSTSEC-2099-0001",
+    }
+    known = by_key["crates.io/time/GHSA-wcg3-cvx6-7396"]
+    assert (known.severity, known.evidence["severity_source"]) == ("high", "cvss")
+    assert known.evidence["fixed"] == ["0.2.23"]
+    assert known.evidence["dependency"] == "direct"
+    unknown = by_key["crates.io/time/RUSTSEC-2099-0001"]
+    assert (unknown.severity, unknown.evidence["severity_source"]) == ("medium", "default")
+    assert unknown.url == "https://osv.dev/vulnerability/RUSTSEC-2099-0001"
+
+
+def test_withdrawn_advisories_are_dropped():
+    files = {("widget", "requirements.txt"): "flask==3.0.0\n"}
+    osv = FakeOSV(
+        vulnerable={("PyPI", "flask", "3.0.0"): ["GHSA-gone-gone-gone"]},
+        advisories={
+            "GHSA-gone-gone-gone": advisory(
+                "GHSA-gone-gone-gone", "flask", withdrawn="2026-01-01T00:00:00Z"
+            )
+        },
+    )
+    findings, ctx, _, _ = run(files, osv)
+    assert findings == []
+    assert not ctx.errors
+
+
+def test_two_installed_versions_of_one_package_share_a_finding():
+    files = {("widget", "package-lock.json"): PACKAGE_LOCK_V3}
+    osv = FakeOSV(
+        vulnerable={
+            ("npm", "qs", "6.5.0"): ["GHSA-hrpp-h998-j3pp"],
+            ("npm", "qs", "6.11.0"): ["GHSA-hrpp-h998-j3pp"],
+        },
+        advisories={
+            "GHSA-hrpp-h998-j3pp": with_fixes(
+                advisory(
+                    "GHSA-hrpp-h998-j3pp",
+                    "qs",
+                    ecosystem="npm",
+                    database_specific={"severity": "HIGH"},
+                ),
+                "6.5.3",
+                "6.11.1",
+            )
+        },
+    )
+    findings, _, _, _ = run(files, osv)
+    assert [f.key for f in findings] == ["npm/qs/GHSA-hrpp-h998-j3pp"]
+    assert findings[0].evidence["installed"] == ["6.5.0", "6.11.0"]
+    assert findings[0].evidence["fixed"] == ["6.5.3", "6.11.1"]
+    assert findings[0].title.startswith("qs 6.5.0, 6.11.0: ")
+
+
+def test_dev_only_packages_are_capped_below_critical():
+    files = {("widget", "package-lock.json"): PACKAGE_LOCK_V3}
+    critical = {"severity": "CRITICAL"}
+    osv = FakeOSV(
+        vulnerable={
+            ("npm", "vitest", "2.1.9"): ["GHSA-dev1-dev1-dev1"],
+            ("npm", "express", "4.18.2"): ["GHSA-run1-run1-run1"],
+        },
+        advisories={
+            "GHSA-dev1-dev1-dev1": advisory(
+                "GHSA-dev1-dev1-dev1", "vitest", ecosystem="npm", database_specific=critical
+            ),
+            "GHSA-run1-run1-run1": advisory(
+                "GHSA-run1-run1-run1", "express", ecosystem="npm", database_specific=critical
+            ),
+        },
+    )
+    findings, _, _, _ = run(files, osv)
+    by_key = {f.key: f for f in findings}
+    dev = by_key["npm/vitest/GHSA-dev1-dev1-dev1"]
+    assert dev.severity == "high"
+    assert dev.evidence["severity_before_dev_cap"] == "critical"
+    assert "direct development dependency" in dev.detail
+    assert by_key["npm/express/GHSA-run1-run1-run1"].severity == "critical"
+
+    uncapped, _, _, _ = run(files, osv, thresholds={"vulns_dev_cap": ""})
+    assert {f.key: f.severity for f in uncapped}["npm/vitest/GHSA-dev1-dev1-dev1"] == "critical"
+
+
+def test_a_wall_of_advisories_for_one_package_rolls_up():
+    files = {("widget", "uv.lock"): UV_LOCK}
+    ids = [f"GHSA-pil{n}-pil{n}-pil{n}" for n in range(7)]
+    labels = ["MODERATE", "HIGH", "CRITICAL", "HIGH", "LOW", "MODERATE", "HIGH"]
+    advisories = {
+        vuln_id: with_fixes(
+            advisory(
+                vuln_id,
+                "pillow",
+                summary=f"Pillow problem {n}",
+                database_specific={"severity": labels[n]},
+            ),
+            "10.2.0" if n % 2 else "10.3.0",
+        )
+        for n, vuln_id in enumerate(ids)
+    }
+    osv = FakeOSV(vulnerable={("PyPI", "pillow", "10.0.0"): ids}, advisories=advisories)
+    findings, ctx, _, _ = run(files, osv)
+    assert not ctx.errors
+    assert [f.key for f in findings] == ["PyPI/pillow/many"]
+    finding = findings[0]
+    assert finding.severity == "critical"
+    assert finding.title == (
+        "pillow 10.0.0: 7 known vulnerabilities (1 critical, 3 high, 2 medium, 1 low)"
+    )
+    assert "lowest version with every listed fix is 10.3.0" in finding.detail
+    assert finding.evidence["advisory_count"] == 7
+    assert finding.evidence["fixed_by_upgrading_to"] == "10.3.0"
+    assert finding.evidence["advisories"][0]["id"] == "GHSA-pil2-pil2-pil2"
+    assert sorted(a["id"] for a in finding.evidence["advisories"]) == ids
+
+    # Raising the threshold (or 0) gives the individual findings back.
+    for value in (7, 0):
+        each, _, _, _ = run(files, osv, thresholds={"vulns_rollup_over": value})
+        assert sorted(f.key for f in each) == [f"PyPI/pillow/{i}" for i in ids]
+
+
+def test_osv_down_is_one_collector_error_and_no_vuln_findings():
+    files = {
+        ("widget", "requirements.txt"): "flask==3.0.0\n",
+        ("gadget", "pyproject.toml"): '[project]\ndependencies = ["flask>=3"]\n',
+    }
+    findings, ctx, osv, _ = run(files, FakeOSV(fail=True), repos=("widget", "gadget"))
+    assert [(e.collector, e.repo) for e in ctx.errors] == [("vulns", None)]
+    assert "OSV could not be reached" in ctx.errors[0].message
+    assert len(osv.requests) == vulns.OSV_ATTEMPTS
+    # The unpinned note is not a vulnerability finding and does not need OSV.
+    assert [f.id for f in findings] == ["vulns:gadget:unpinned"]
+
+
+def test_osv_server_error_on_details_is_also_a_collector_error():
+    files = {("widget", "requirements.txt"): "flask==3.0.0\n"}
+    osv = FakeOSV(vulnerable={("PyPI", "flask", "3.0.0"): ["GHSA-aaaa-aaaa-aaaa"]})
+    real = osv.handler
+
+    def handler(request):
+        if request.method == "GET":
+            osv.requests.append(request)
+            return httpx.Response(503)
+        return real(request)
+
+    osv.handler = handler
+    findings, ctx, _, _ = run(files, osv)
+    assert findings == []
+    assert [(e.collector, e.repo) for e in ctx.errors] == [("vulns", None)]
+
+
+def test_unpinned_repo_gets_one_info_finding():
+    files = {
+        ("widget", "pyproject.toml"): '[project]\nname = "x"\ndependencies = ["flask>=3"]\n',
+        ("widget", "requirements-dev.txt"): "pytest\nruff>=0.6\n",
+    }
+    findings, ctx, osv, _ = run(files)
+    assert not ctx.errors
+    assert osv.requests == []
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.id == "vulns:widget:unpinned"
+    assert finding.severity == "info"
+    assert finding.title == "Dependencies not pinned, not checked (PyPI)"
+    assert finding.evidence["manifests"] == ["pyproject.toml", "requirements-dev.txt"]
+
+
+def test_manifest_without_dependencies_is_not_called_unpinned():
+    files = {
+        ("widget", "pyproject.toml"): "[tool.ruff]\nline-length = 100\n",
+        ("widget", "package.json"): '{"name": "x", "scripts": {"build": "true"}}',
+        ("widget", "README.md"): "# widget\n",
+    }
+    findings, ctx, _, _ = run(files)
+    assert findings == []
+    assert not ctx.errors
+
+
+def test_unpinned_ecosystem_beside_a_pinned_one_is_still_reported():
+    files = {
+        ("widget", "uv.lock"): UV_LOCK,
+        ("widget", "pyproject.toml"): '[project]\ndependencies = ["flask"]\n',
+        ("widget", "frontend/package.json"): '{"dependencies": {"express": "^4"}}',
+        ("widget", "frontend/yarn.lock"): "# yarn lockfile v1\n",
+        ("widget", "Cargo.toml"): '[dependencies]\nserde = "1"\n',
+    }
+    findings, _, _, _ = run(files)
+    assert [f.key for f in findings] == ["unpinned"]
+    evidence = findings[0].evidence
+    assert evidence["ecosystems"] == ["crates.io", "npm"]
+    assert evidence["manifests"] == ["Cargo.toml", "frontend/package.json"]
+    assert evidence["unsupported_lockfiles"] == ["frontend/yarn.lock"]
+    assert evidence["checked_ecosystems"] == ["PyPI"]
+
+
+def test_requirements_includes_are_followed_one_level_inside_the_repo():
+    files = {
+        (
+            "widget",
+            "requirements.txt",
+        ): "-r requirements/base.txt\n-r ../outside.txt\nflask==3.0.0\n",
+        ("widget", "requirements/base.txt"): "-r deeper.txt\nidna==3.6\n",
+        ("widget", "requirements/deeper.txt"): "six==1.16.0\n",
+        ("widget", "deploy/extra.txt"): "tornado==6.0\n",
+    }
+    osv = FakeOSV(
+        vulnerable={("PyPI", "idna", "3.6"): ["PYSEC-2024-60"]},
+        advisories={"PYSEC-2024-60": advisory("PYSEC-2024-60", "idna")},
+    )
+    findings, ctx, _, gh = run(files, osv)
+    assert not ctx.errors
+    # requirements/ is listed as a directory too, so deeper.txt is read as a
+    # file in its own right; deploy/ is not one of the fixed places.
+    assert sorted(q["package"]["name"] for q in osv.queries) == ["flask", "idna", "six"]
+    assert findings[0].evidence["lockfiles"] == ["requirements/base.txt"]
+    read = [c[1] for c in gh.calls if c[0] == "file"]
+    assert len(read) == len(set(read))
+    assert not any("outside" in path for path in read)
+
+
+def test_one_unreadable_repo_does_not_lose_the_others():
+    files = {
+        ("widget", "package-lock.json"): "{broken",
+        ("gadget", "requirements.txt"): "flask==3.0.0\n",
+    }
+    osv = FakeOSV(
+        vulnerable={("PyPI", "flask", "3.0.0"): ["PYSEC-2024-77"]},
+        advisories={"PYSEC-2024-77": advisory("PYSEC-2024-77", "flask")},
+    )
+    findings, ctx, _, _ = run(files, osv, repos=("widget", "gadget"))
+    assert [(e.repo, "cannot parse package-lock.json" in e.message) for e in ctx.errors] == [
+        ("widget", True)
+    ]
+    assert [f.id for f in findings] == ["vulns:gadget:PyPI/flask/PYSEC-2024-77"]
+
+
+def test_github_error_listing_a_repo_is_reported_per_repo():
+    class Flaky(FakeGH):
+        def ls(self, repo, path="", ref=None):
+            if repo == "widget":
+                raise GHError("gh: Server Error (HTTP 502)", 502)
+            return super().ls(repo, path, ref)
+
+    gh = Flaky(files={("gadget", "requirements.txt"): "flask==3.0.0\n"})
+    findings, ctx, osv, _ = run({}, repos=("widget", "gadget"), gh=gh)
+    assert [(e.collector, e.repo) for e in ctx.errors] == [("vulns", "widget")]
+    assert findings == []
+    assert len(osv.queries) == 1
+
+
+def test_api_call_budget_per_repo():
+    files = {
+        ("widget", "uv.lock"): UV_LOCK,
+        ("widget", "pyproject.toml"): "[project]\n",
+        ("widget", "requirements.txt"): "flask==3.0.0\n",
+        ("widget", "frontend/package-lock.json"): PACKAGE_LOCK_V3,
+        ("widget", "frontend/package.json"): "{}",
+        ("widget", "backend/Cargo.lock"): CARGO_LOCK,
+        ("widget", "server/x"): "",
+        ("widget", "client/x"): "",
+    }
+    _, ctx, _, gh = run(files)
+    assert not ctx.errors
+    assert len(gh.calls) <= 10
+    assert {c[0] for c in gh.calls} <= {"ls", "file"}
+
+
+def test_loose_requirements_beside_pinned_ones_are_reported_as_partly_checked():
+    files = {
+        ("widget", "requirements.txt"): "flask>=3\ngunicorn\n",
+        ("widget", "requirements-dev.txt"): "pytest==8.2.0\n",
+        ("widget", "pyproject.toml"): '[project]\ndependencies = ["flask>=3"]\n',
+    }
+    findings, ctx, osv, gh = run(files)
+    assert not ctx.errors
+    assert [q["package"]["name"] for q in osv.queries] == ["pytest"]
+    assert [f.key for f in findings] == ["unpinned"]
+    assert findings[0].title == "Some dependencies not pinned, not checked (PyPI)"
+    assert findings[0].evidence["manifests"] == ["requirements.txt"]
+    assert findings[0].evidence["partly_checked_ecosystems"] == ["PyPI"]
+    assert ("file", "widget:pyproject.toml", None) not in gh.calls
+
+
+def test_uv_lock_covers_loose_requirements_files():
+    files = {
+        ("widget", "uv.lock"): UV_LOCK,
+        ("widget", "requirements.txt"): "flask>=3\n",
+    }
+    findings, ctx, _, _ = run(files)
+    assert findings == []
+    assert not ctx.errors

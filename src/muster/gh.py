@@ -113,7 +113,7 @@ class GhCli:
 
     @staticmethod
     def _check_api_path(path: str) -> str:
-        if path.startswith("/") or path.startswith("http") or ".." in path.split("/"):
+        if path.startswith(("/", "http")) or ".." in path.split("/"):
             raise GHError(f"refusing unsafe API path: {path!r}")
         return path
 
@@ -149,7 +149,11 @@ class GhCli:
         return items[:limit]
 
     def get_text(self, path: str, accept: str = "application/vnd.github.raw+json") -> str:
-        return self._run([self._check_api_path(path), "-H", f"Accept: {accept}"])
+        # Actions logs are full of ANSI colour, which gh refuses to print
+        # without this flag. Callers treat the text as untrusted and strip it.
+        return self._run(
+            [self._check_api_path(path), "--allow-escape-sequences", "-H", f"Accept: {accept}"]
+        )
 
     def _repo(self, repo: str, suffix: str = "") -> str:
         base = f"repos/{self.owner}/{check_segment(repo, 'repo')}"

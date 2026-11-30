@@ -1,0 +1,80 @@
+# Nightly roll call. Copy this into a PRIVATE repo that holds your muster.yaml:
+# the brief names every repo you own, including private ones.
+#
+# Secrets:
+#   MUSTER_GH_TOKEN    fine-grained PAT, all repositories, read-only:
+#                      Actions, Administration, Contents, Dependabot alerts,
+#                      Issues, Metadata, Pull requests, Secret scanning alerts.
+#   ANTHROPIC_API_KEY  Console API key. Omit it and the run falls back to the
+#                      deterministic brief.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 11 * * *" # 11:17 UTC, before the morning on the US west coast
+  workflow_dispatch:
+    inputs:
+      no_agent:
+        description: Skip the triage agent
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muster-nightly
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.MUSTER_GH_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      MUSTER_STATE_DIR: state
+      NO_AGENT: ${{ inputs.no_agent && '--no-agent' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # state.db carries first-seen dates and the spend ledger between runs.
+      # Cache keys are immutable, so save under a fresh key and restore the
+      # newest one.
+      - uses: actions/cache/restore@v4
+        with:
+          path: state/state.db
+          key: muster-state-${{ github.run_id }}
+          restore-keys: muster-state-
+
+      - name: Install
+        run: pip install "muster[agent] @ git+https://github.com/${{ github.repository_owner }}/muster"
+
+      - name: Roll call
+        run: muster run $NO_AGENT
+
+      - name: Job summary
+        if: always()
+        run: test -f state/latest.md && cat state/latest.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: brief-${{ github.run_id }}
+          path: |
+            state/latest.md
+            state/latest.html
+            state/brief.json
+          retention-days: 30
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state/state.db
+          key: muster-state-${{ github.run_id }}

@@ -63,7 +63,9 @@ def cmd_collect(config: Config, args: argparse.Namespace) -> int:
 def _render(config: Config, facts: Facts, diff, brief, now: datetime, state) -> None:
     from muster.report import render_html, render_markdown
 
-    spend = state.spend_summary(now, config.monthly_budget_usd)
+    # Spend is shown as of the run being rendered, not as of the re-render.
+    as_of = datetime.fromisoformat(facts.generated_at)
+    spend = state.spend_summary(as_of, config.monthly_budget_usd)
     markdown = render_markdown(facts, diff, brief, spend)
     html = render_html(facts, diff, brief, spend)
     day = facts.generated_at[:10]
