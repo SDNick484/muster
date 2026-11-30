@@ -232,6 +232,23 @@ own repos) falls back to public repos; a timeout, a server error, or a rate
 limit raises. `include` (or `--repo`) naming a repo the listing does not
 offer is a config error, and so is an empty fleet.
 
+## Pacing (`muster.gh.Pacer`)
+
+Every request made through one `GhCli` passes `Pacer.wait()` first. It has
+two brakes, shared by all threads:
+
+1. Spacing. With `github_calls_per_hour` set, requests are handed evenly
+   spaced start times. Time a request takes counts toward the gap, and a slow
+   stretch is never made up with a burst afterwards.
+2. Reserve. Every 25 requests it reads GitHub's `rate_limit` endpoint (which
+   costs nothing). Below `github_reserve`, every thread waits for the reset,
+   at most three times per check, and says so on stderr.
+
+A full run uses the configured pace. Partial runs, the triage agent's tools,
+and issue planning are unspaced and honour the reserve only. If the allowance
+cannot be read, requests carry on; hitting the limit anyway is still reported
+by the collectors as "could not check", never as clean.
+
 ## State (`src/muster/state.py`)
 
 SQLite at `state_dir/state.db`, WAL, schema version in `PRAGMA user_version`

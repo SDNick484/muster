@@ -96,7 +96,12 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # muster spaces its GitHub requests (github_calls_per_hour in muster.yaml,
+    # 400 by default), so a full run takes about two hours, most of it asleep.
+    # A sleeping job still uses Actions minutes: free in a public repo, counted
+    # against the plan's allowance in a private one. To shorten it, raise
+    # github_calls_per_hour, or pass --pace on the "Roll call" step.
+    timeout-minutes: 300
     # No secret is set at the job level: see "Where the secrets go" above.
     env:
       MUSTER_STATE_DIR: state

@@ -73,6 +73,22 @@ closed and listed under "Left the fleet", not under "Resolved". Several
 advisories against one package in one repo are one line and count once, at
 the worst severity, with the advisories listed underneath.
 
+### Sharing the GitHub allowance
+
+A full run over a few dozen repos is several hundred GitHub requests, and
+GitHub allows a token 5000 an hour for everything it does. `muster` is built
+to stay out of the way:
+
+- `github_calls_per_hour` (default 400) spaces a full run's requests evenly,
+  so it trickles along for a couple of hours instead of arriving in one burst.
+- `github_reserve` (default 1500) is what it always leaves for other work.
+  When fewer requests remain in the hour, it pauses until the allowance
+  resets and then carries on.
+
+`muster run --pace 0` goes flat out for one run, and `--pace N` sets any other
+rate. A partial look (`--only`, `--repo`) is a handful of requests and is not
+spaced. The reserve applies in every case, including the agent's tools.
+
 ### Exit codes
 
 | Code | Meaning |

@@ -12,6 +12,10 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
@@ -258,6 +262,99 @@ def check_api_path(path: str, owner: str) -> str:
     return path
 
 
+def _probe_rate_limit() -> tuple[int, float]:
+    """(requests left this hour, epoch second the hour resets). Asking is free:
+    GitHub does not count the rate_limit endpoint against the limit."""
+    proc = subprocess.run(
+        ["gh", "api", "--method", "GET", "rate_limit"],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    core = json.loads(proc.stdout)["resources"]["core"]
+    return int(core["remaining"]), float(core["reset"])
+
+
+def _say(message: str) -> None:
+    print(f"muster: {message}", file=sys.stderr, flush=True)
+
+
+class Pacer:
+    """Keeps muster from crowding out everything else that uses the token.
+
+    Two independent brakes, both shared by every thread using one GhCli:
+
+    - calls_per_hour spaces requests evenly, so a full run trickles along
+      for a few hours instead of spending its calls in one burst. 0 = no
+      spacing.
+    - reserve is the number of requests muster always leaves in the hourly
+      allowance for other work. Every PROBE_EVERY requests it asks GitHub
+      what is left; below the reserve, all requests wait for the reset.
+      0 = never check.
+
+    If the allowance cannot be read, requests carry on: a failed probe must
+    not stall a run, and the limit itself is still reported as "could not
+    check" by the collectors when it is hit.
+    """
+
+    PROBE_EVERY = 25
+    MAX_PAUSE = 3700.0  # the window is an hour; never sleep much past one
+
+    def __init__(
+        self,
+        calls_per_hour: float = 0,
+        reserve: int = 0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        probe: Callable[[], tuple[int, float]] = _probe_rate_limit,
+        notify: Callable[[str], None] = _say,
+    ) -> None:
+        self.interval = 3600.0 / calls_per_hour if calls_per_hour > 0 else 0.0
+        self.reserve = max(0, int(reserve))
+        self._clock, self._wall, self._sleep = clock, wall, sleep
+        self._probe, self._notify = probe, notify
+        self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
+        self._next = 0.0  # earliest clock time the next request may start
+        self.calls = 0
+        self.paused_seconds = 0.0
+
+    def wait(self) -> None:
+        """Block until this request may go. Called once before every request."""
+        with self._lock:
+            self.calls += 1
+            probe_due = self.reserve > 0 and self.calls % self.PROBE_EVERY == 1
+        if probe_due:
+            self._hold_for_reserve()
+        with self._lock:
+            now = self._clock()
+            slot = max(now, self._next)
+            self._next = slot + self.interval
+            delay = slot - now
+        if delay > 0:
+            self._sleep(delay)
+
+    def _hold_for_reserve(self) -> None:
+        with self._probe_lock:
+            for _ in range(3):
+                try:
+                    remaining, reset = self._probe()
+                except Exception:  # noqa: BLE001 - unknown allowance: carry on
+                    return
+                if remaining >= self.reserve:
+                    return
+                pause = min(max(reset - self._wall(), 0.0) + 5.0, self.MAX_PAUSE)
+                self._notify(
+                    f"GitHub allowance is at {remaining}, under the reserve of {self.reserve};"
+                    f" pausing {pause / 60:.0f} min until it resets"
+                )
+                with self._lock:
+                    # Every other thread queues behind the pause too.
+                    self._next = max(self._next, self._clock() + pause)
+                self.paused_seconds += pause
+                self._sleep(pause)
+
+
 class GhCli:
     """GET-only wrapper over `gh api`.
 
@@ -269,14 +366,17 @@ class GhCli:
       repo listings, and nothing that could resolve to anything else.
     """
 
-    def __init__(self, owner: str, timeout: float = 60.0) -> None:
+    def __init__(self, owner: str, timeout: float = 60.0, pacer: Pacer | None = None) -> None:
         self.owner = check_segment(owner, "owner")
         self.timeout = timeout
+        self.pacer = pacer
 
     # -- low level ---------------------------------------------------------
 
     def _run(self, args: list[str]) -> str:
         cmd = ["gh", "api", "--method", "GET", *args]
+        if self.pacer is not None:
+            self.pacer.wait()
         try:
             proc = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=self.timeout, check=False

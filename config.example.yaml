@@ -13,6 +13,15 @@ pushed_within_days: 365
 collectors: [ci, backlog, deps, vulns, actions, settings]
 workers: 8
 
+# Sharing the GitHub token with your other work. A full run is several
+# hundred requests against GitHub's 5000 an hour. At 400 an hour it takes
+# about two hours and is never more than a trickle; raise it for a faster
+# run, or set 0 for no spacing. `muster run --pace N` overrides it once.
+github_calls_per_hour: 400
+# Requests muster always leaves in the hourly allowance. When fewer remain,
+# it pauses until the allowance resets and then carries on.
+github_reserve: 1500
+
 # Per-collector thresholds. Each collector's module docstring lists the
 # names it reads and their defaults.
 thresholds: {}

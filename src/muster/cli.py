@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from muster.config import ALL_COLLECTORS, Config, ConfigError, load_config
-from muster.gh import GhCli, GHError
+from muster.gh import GhCli, GHError, Pacer
 from muster.models import Facts, unit_severity, units
 from muster.text import log_line
 
@@ -81,10 +81,34 @@ def _apply_selection(config: Config, args: argparse.Namespace) -> bool:
     return partial
 
 
-def _collect(config: Config, now: datetime) -> Facts:
+def _pace(config: Config, args: argparse.Namespace, partial: bool) -> int:
+    """Requests per hour for the collectors. A full run uses the configured
+    pace; a partial look is a handful of requests and runs unspaced. --pace
+    overrides either. The reserve applies in every case."""
+    asked = getattr(args, "pace", None)
+    if asked is not None:
+        if asked < 0:
+            raise ConfigError("--pace must be 0 (no spacing) or a positive number")
+        return asked
+    return 0 if partial else max(0, config.github_calls_per_hour)
+
+
+def _gh(config: Config, calls_per_hour: int = 0) -> GhCli:
+    """A GitHub reader that honours the reserve, spaced when asked."""
+    gh = GhCli(config.owner)
+    gh.pacer = Pacer(calls_per_hour, config.github_reserve)
+    return gh
+
+
+def _collect(config: Config, now: datetime, calls_per_hour: int = 0) -> Facts:
     from muster.collect import run_collectors
 
-    facts = run_collectors(GhCli(config.owner), config, now=now)
+    if calls_per_hour:
+        _out(
+            f"pacing GitHub requests at {calls_per_hour} an hour, keeping {config.github_reserve}"
+            " in reserve; a full run takes a while (--pace 0 to go flat out)"
+        )
+    facts = run_collectors(_gh(config, calls_per_hour), config, now=now)
     if not facts.repos:
         raise ConfigError(
             f"no repos to check: {config.owner} has none that this token can see and the"
@@ -137,8 +161,8 @@ def blind_reason(facts: Facts) -> str | None:
 
 
 def cmd_collect(config: Config, args: argparse.Namespace) -> int:
-    _apply_selection(config, args)
-    facts = _collect(config, datetime.now(UTC))
+    partial = _apply_selection(config, args)
+    facts = _collect(config, datetime.now(UTC), _pace(config, args, partial))
     # Not state_dir/facts.json: that one belongs to the last full run's brief.
     path = config.state_dir / "collect" / "facts.json"
     _write(path, json.dumps(facts.to_dict(), indent=1))
@@ -174,7 +198,7 @@ def _triage(facts: Facts, diff, config: Config, *, use_agent: bool):
     from muster.triage import deterministic_brief, run_triage
 
     try:
-        return run_triage(facts, diff, config, GhCli(config.owner), use_agent=use_agent)
+        return run_triage(facts, diff, config, _gh(config), use_agent=use_agent)
     except Exception as exc:  # noqa: BLE001 - any failure falls back
         brief = deterministic_brief(facts, diff)
         reason = " ".join(f"{type(exc).__name__}: {exc}".split())[:240]
@@ -200,7 +224,7 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
     partial = _apply_selection(config, args)
     out_dir = config.state_dir / "partial" if partial else config.state_dir
     main_db = config.state_dir / "state.db"
-    facts = _collect(config, datetime.now(UTC))
+    facts = _collect(config, datetime.now(UTC), _pace(config, args, partial))
     _out(_summary_line(facts))
 
     db = out_dir / "state.db"
@@ -359,7 +383,7 @@ def cmd_file(config: Config, args: argparse.Namespace) -> int:
         )
     planned = plan_issues(
         brief,
-        GhCli(config.owner),
+        _gh(config),
         repos,
         allow_private_mentions=args.allow_private_mentions,
     )
@@ -435,6 +459,13 @@ def build_parser() -> argparse.ArgumentParser:
     def selection(p: argparse.ArgumentParser) -> None:
         p.add_argument("--only", help="comma-separated collectors to run")
         p.add_argument("--repo", action="append", help="limit to this repo (repeatable)")
+        p.add_argument(
+            "--pace",
+            type=int,
+            metavar="N",
+            help="GitHub requests per hour for this run (0 = no spacing);"
+            " default: github_calls_per_hour for a full run, 0 for a partial one",
+        )
 
     p = sub.add_parser("collect", help="gather facts, write collect/facts.json")
     selection(p)

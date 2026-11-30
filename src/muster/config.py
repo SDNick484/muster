@@ -31,6 +31,10 @@ class Config:
     # Collectors.
     collectors: list[str] = field(default_factory=lambda: list(ALL_COLLECTORS))
     workers: int = 8
+    # Being a good neighbour to whatever else uses the same GitHub token.
+    # A full run is several hundred requests against a 5000/hour allowance.
+    github_calls_per_hour: int = 400  # spread a full run over time; 0 = no spacing
+    github_reserve: int = 1500  # requests always left for other work; 0 = no check
     # Collector thresholds. Collectors read these with .get() and a default,
     # so a new threshold never needs a schema change here.
     thresholds: dict[str, Any] = field(default_factory=dict)
