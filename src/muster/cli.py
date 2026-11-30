@@ -5,7 +5,9 @@ Exit codes:
     0  done.
     1  the command could not do what was asked: nothing to render or file
        yet, `report` refused a facts.json that is not the latest run, an
-       issue could not be created, or the brief could not be rendered.
+       issue could not be created, `file` blocked a drafted issue (it names
+       a private repo), `file --yes` was given no plan digest or one that
+       no longer matches, or the brief could not be rendered.
     2  the run could not start or could not be recorded: bad config, the
        repo list could not be read, a repo named with --repo is not in the
        fleet, the state database is locked or newer than this run. Nothing
@@ -36,11 +38,24 @@ from pathlib import Path
 from muster.config import ALL_COLLECTORS, Config, ConfigError, load_config
 from muster.gh import GhCli, GHError
 from muster.models import Facts, unit_severity, units
+from muster.text import log_line
 
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_NOT_RUN = 2
 EXIT_BLIND = 3
+
+
+def _out(text: str, *, keep_spacing: bool = False) -> None:
+    """Print one line. Everything the CLI prints goes through here or _err:
+    headlines, notes, and error messages can carry text from a repository or
+    from the agent, and the nightly job's log is read by the Actions runner,
+    which would act on a line starting `::error` or `::add-mask::`."""
+    print(log_line(text, keep_spacing=keep_spacing))
+
+
+def _err(text: str) -> None:
+    print(log_line(text), file=sys.stderr)
 
 
 def _write(path: Path, text: str) -> None:
@@ -127,8 +142,8 @@ def cmd_collect(config: Config, args: argparse.Namespace) -> int:
     # Not state_dir/facts.json: that one belongs to the last full run's brief.
     path = config.state_dir / "collect" / "facts.json"
     _write(path, json.dumps(facts.to_dict(), indent=1))
-    print(_summary_line(facts))
-    print(f"wrote {path}")
+    _out(_summary_line(facts))
+    _out(f"wrote {path}")
     return EXIT_OK
 
 
@@ -186,7 +201,7 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
     out_dir = config.state_dir / "partial" if partial else config.state_dir
     main_db = config.state_dir / "state.db"
     facts = _collect(config, datetime.now(UTC))
-    print(_summary_line(facts))
+    _out(_summary_line(facts))
 
     db = out_dir / "state.db"
     if partial:
@@ -228,12 +243,10 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
             _render(out_dir, facts, diff, brief, spend, dated=not partial)
         except Exception as exc:  # noqa: BLE001 - brief.json is already safe
             rendered = False
-            print(
+            _err(
                 f"muster: rendering failed ({type(exc).__name__}: {exc}). The brief is in"
                 f" {out_dir / 'brief.json'}"
-                + ("." if partial else "; `muster report` renders it again."),
-                file=sys.stderr,
-            )
+                + ("." if partial else "; `muster report` renders it again."))
         else:
             state.mark_briefed(facts.generated_at)
     finally:
@@ -249,16 +262,16 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
     line += f", {unread} unread (known findings that could not be re-checked)"
     if departed:
         line += f", {departed} closed because their repo left the fleet"
-    print(line)
-    print(f"brief ({brief.mode}): {brief.headline}")
+    _out(line)
+    _out(f"brief ({brief.mode}): {brief.headline}")
     for note in brief.notes:
-        print(f"  note: {note}")
+        _out(f"  note: {note}", keep_spacing=True)
     if not rendered:
         return EXIT_FAILED
-    print(f"wrote {out_dir / 'latest.md'} and latest.html")
+    _out(f"wrote {out_dir / 'latest.md'} and latest.html")
     reason = blind_reason(facts)
     if reason:
-        print(f"muster: the brief is incomplete: {reason}", file=sys.stderr)
+        _err(f"muster: the brief is incomplete: {reason}")
         return EXIT_BLIND
     return EXIT_OK
 
@@ -271,22 +284,20 @@ def cmd_report(config: Config, args: argparse.Namespace) -> int:
     brief_path = config.state_dir / "brief.json"
     db = config.state_dir / "state.db"
     if not facts_path.exists() or not db.exists():
-        print("nothing to render yet: run `muster run` first", file=sys.stderr)
+        _err("nothing to render yet: run `muster run` first")
         return EXIT_FAILED
     facts = Facts.from_dict(json.loads(facts_path.read_text()))
     state = State(db)
     try:
         latest = state.latest_run()
         if latest is None:
-            print("no recorded run in state.db: run `muster run` first", file=sys.stderr)
+            _err("no recorded run in state.db: run `muster run` first")
             return EXIT_FAILED
         if latest["generated_at"] != facts.generated_at:
-            print(
+            _err(
                 f"muster: {facts_path} is from {facts.generated_at}, but the latest recorded"
                 f" run is {latest['generated_at']}. Rendering one against the other would mix"
-                " two runs, so nothing was rendered. Run `muster run` to produce a fresh brief.",
-                file=sys.stderr,
-            )
+                " two runs, so nothing was rendered. Run `muster run` to produce a fresh brief.")
             return EXIT_FAILED
         diff = state.last_diff()
         brief = None
@@ -311,34 +322,84 @@ def cmd_report(config: Config, args: argparse.Namespace) -> int:
         state.mark_briefed(facts.generated_at)
     finally:
         state.close()
-    print(f"wrote {config.state_dir / 'latest.md'} and latest.html")
+    _out(f"wrote {config.state_dir / 'latest.md'} and latest.html")
     return EXIT_OK
 
 
+def _fleet(config: Config):
+    """The repos of the last full run, or None when there is no usable record."""
+    try:
+        return Facts.from_dict(json.loads((config.state_dir / "facts.json").read_text())).repos
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def cmd_file(config: Config, args: argparse.Namespace) -> int:
-    from muster.issues import file_issues, plan_issues
+    from muster.issues import file_issues, plan_digest, plan_issues
     from muster.triage import Brief
 
     brief_path = config.state_dir / "brief.json"
     if not brief_path.exists():
-        print("no brief yet: run `muster run` first", file=sys.stderr)
+        _err("no brief yet: run `muster run` first")
         return EXIT_FAILED
+    if args.yes and not args.plan:
+        _err(
+            "muster: --yes needs --plan <digest>. Run `muster file` first, read what it would"
+            " create, and pass the digest it prints. Nothing was created."
+        )
+        return EXIT_FAILED
+    # The brief is read once. What is printed, what the digest covers, and
+    # what is created all come from this one in-memory plan.
     brief = Brief.from_dict(json.loads(brief_path.read_text()))
-    planned = plan_issues(brief, GhCli(config.owner))
+    repos = _fleet(config)
+    if repos is None:
+        _err(
+            f"muster: {config.state_dir / 'facts.json'} is missing or unreadable, so the"
+            " visibility of the target repos is unknown"
+        )
+    planned = plan_issues(
+        brief,
+        GhCli(config.owner),
+        repos,
+        allow_private_mentions=args.allow_private_mentions,
+    )
     if not planned:
-        print("the last brief proposed no issues")
+        _out("the last brief proposed no issues")
         return EXIT_OK
-    wanted = sum(1 for issue in planned if not issue.existing_url)
+    digest = plan_digest(planned, config.owner)
+    wanted = sum(1 for issue in planned if issue.to_create)
+    blocked = sum(1 for issue in planned if issue.blocked and not issue.existing_url)
+    if args.yes and args.plan.strip().lower() != digest:
+        _err(
+            f"muster: the plan is {digest}, not {args.plan}: what would be filed now is not"
+            " what that dry run showed (a newer run replaced the brief, an issue was opened"
+            " or closed, or the flags differ). Nothing was created. Run `muster file` again"
+            " and read the new plan."
+        )
+        return EXIT_FAILED
     urls = file_issues(planned, config.owner, yes=args.yes)
     for url in urls:
-        print(url)
+        _out(url)
+    if blocked:
+        _err(
+            f"muster: {blocked} issue{'' if blocked == 1 else 's'} blocked and not filed: the"
+            " text names a private repo, or the target's visibility is unknown"
+        )
     if not args.yes:
-        print("dry run: nothing was created. Re-run with --yes to file these.")
-        return EXIT_OK
+        _out(f"plan {digest}: {wanted} to create, {blocked} blocked, {len(planned)} drafted")
+        if wanted:
+            flags = " --allow-private-mentions" if args.allow_private_mentions else ""
+            _out(
+                "dry run: nothing was created. To file exactly what is shown above:"
+                f" muster file --yes --plan {digest}{flags}"
+            )
+        else:
+            _out("dry run: nothing was created, and nothing would be.")
+        return EXIT_FAILED if blocked else EXIT_OK
     if len(urls) < wanted:
-        print(f"muster: created {len(urls)} of {wanted} issues", file=sys.stderr)
+        _err(f"muster: created {len(urls)} of {wanted} issues")
         return EXIT_FAILED
-    return EXIT_OK
+    return EXIT_FAILED if blocked else EXIT_OK
 
 
 def cmd_spend(config: Config, args: argparse.Namespace) -> int:
@@ -350,15 +411,16 @@ def cmd_spend(config: Config, args: argparse.Namespace) -> int:
         rows = state.spend_rows()
     finally:
         state.close()
-    print(
+    _out(
         f"{summary.month}: ${summary.month_to_date_usd:.2f} of ${summary.monthly_budget_usd:.2f}"
         f" over {summary.runs_this_month} runs, projected ${summary.projected_month_usd:.2f}"
     )
     for row in rows:
-        print(
+        _out(
             f"  {row['at'][:16]}  {row['kind']:<16} {row['model']:<20}"
             f" ${row['cost_usd']:.4f}  {row['input_tokens']:>8} in {row['output_tokens']:>7} out"
-            f"  {row['turns']} turns"
+            f"  {row['turns']} turns",
+            keep_spacing=True,
         )
     return EXIT_OK
 
@@ -386,8 +448,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="re-render the last full run")
     p.set_defaults(func=cmd_report)
 
-    p = sub.add_parser("file", help="plan proposed issues; create them with --yes")
-    p.add_argument("--yes", action="store_true", help="actually create the issues")
+    p = sub.add_parser("file", help="plan proposed issues; create them with --yes --plan")
+    p.add_argument(
+        "--yes", action="store_true", help="actually create the issues; needs --plan"
+    )
+    p.add_argument(
+        "--plan",
+        metavar="DIGEST",
+        help="the digest printed by the dry run; --yes refuses if the plan has changed since",
+    )
+    p.add_argument(
+        "--allow-private-mentions",
+        action="store_true",
+        help="file issues on public repos even when their text names a private repo",
+    )
     p.set_defaults(func=cmd_file)
 
     p = sub.add_parser("spend", help="show the spend ledger")
@@ -403,16 +477,14 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         return args.func(config, args)
     except (ConfigError, GHError, StateError) as exc:
-        print(f"muster: {exc}", file=sys.stderr)
+        _err(f"muster: {exc}")
         return EXIT_NOT_RUN
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc) and "busy" not in str(exc):
             raise
-        print(
+        _err(
             "muster: another muster run is in progress (the state database is locked);"
-            " nothing was recorded",
-            file=sys.stderr,
-        )
+            " nothing was recorded")
         return EXIT_NOT_RUN
 
 

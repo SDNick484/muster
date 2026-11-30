@@ -27,7 +27,9 @@ def test_check_segment_refuses(bad):
         check_segment(bad, "repo")
 
 
-@pytest.mark.parametrize("bad", ["", "/etc/passwd", "a/../b", "a//b", "a?ref=x", "a#b", "a\nb"])
+@pytest.mark.parametrize(
+    "bad", ["", "/etc/passwd", "a/../b", "a//b", "a\nb", "a/./b", "%2e%2e/b", "a%2Fb", "a\\b", "a/"]
+)
 def test_check_repo_path_refuses(bad):
     with pytest.raises(GHError):
         check_repo_path(bad)
@@ -35,6 +37,9 @@ def test_check_repo_path_refuses(bad):
 
 def test_check_repo_path_accepts_normal_paths():
     assert check_repo_path(".github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    # Odd but legitimate file names: GhCli percent-encodes them.
+    for odd in ("docs/what now?.md", "notes/a#b.txt", "100%.md", "a b/c..d/...", "x/.y"):
+        assert check_repo_path(odd) == odd
 
 
 class _Recorder:
@@ -123,7 +128,7 @@ def _with_headers(body, next_query=None):
 def test_get_paged_small_limit_is_one_request_of_that_size(monkeypatch):
     pages = _Pages("[1,2,3]")
     monkeypatch.setattr(subprocess, "run", pages)
-    assert GhCli("octo").get_paged("x", {"state": "open", "per_page": 100}, limit=3) == [1, 2, 3]
+    assert GhCli("octo").get_paged("repos/octo/widget/things", {"state": "open", "per_page": 100}, limit=3) == [1, 2, 3]
     (cmd,) = pages.calls
     assert "per_page=3" in cmd and "state=open" in cmd
     assert "--paginate" not in cmd and "--slurp" not in cmd and "per_page=100" not in cmd
@@ -131,11 +136,11 @@ def test_get_paged_small_limit_is_one_request_of_that_size(monkeypatch):
 
 def test_get_paged_flattens_the_envelope(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _Pages('{"total_count":3,"workflow_runs":[1,2,3]}'))
-    assert GhCli("octo").get_paged("x", limit=2) == [1, 2]
+    assert GhCli("octo").get_paged("repos/octo/widget/things", limit=2) == [1, 2]
     monkeypatch.setattr(subprocess, "run", _Pages('{"a":[1],"b":[2]}'))
-    assert GhCli("octo").get_paged("x", limit=5) == [{"a": [1], "b": [2]}]
+    assert GhCli("octo").get_paged("repos/octo/widget/things", limit=5) == [{"a": [1], "b": [2]}]
     monkeypatch.setattr(subprocess, "run", _Pages(""))
-    assert GhCli("octo").get_paged("x", limit=5) == []
+    assert GhCli("octo").get_paged("repos/octo/widget/things", limit=5) == []
 
 
 def test_get_paged_large_limit_stops_as_soon_as_the_limit_is_reached(monkeypatch):
@@ -146,10 +151,10 @@ def test_get_paged_large_limit_stops_as_soon_as_the_limit_is_reached(monkeypatch
         _with_headers(full, "per_page=100&page=4"),
     )
     monkeypatch.setattr(subprocess, "run", pages)
-    assert len(GhCli("octo").get_paged("x", {"state": "open"}, limit=150)) == 150
+    assert len(GhCli("octo").get_paged("repos/octo/widget/things", {"state": "open"}, limit=150)) == 150
     assert len(pages.calls) == 2  # the third page was never fetched
     for cmd in pages.calls:
-        assert cmd[:5] == ["gh", "api", "--method", "GET", "x"]
+        assert cmd[:5] == ["gh", "api", "--method", "GET", "repos/octo/widget/things"]
         assert "--paginate" not in cmd
     assert "state=open" in pages.calls[0] and "per_page=100" in pages.calls[0]
     assert "page=2" in pages.calls[1]
@@ -161,7 +166,7 @@ def test_get_paged_large_limit_stops_at_the_last_page_and_follows_cursors(monkey
         _with_headers('{"total_count":3,"alerts":[3]}'),
     )
     monkeypatch.setattr(subprocess, "run", pages)
-    assert GhCli("octo").get_paged("x", limit=300) == [1, 2, 3]
+    assert GhCli("octo").get_paged("repos/octo/widget/things", limit=300) == [1, 2, 3]
     assert len(pages.calls) == 2
     assert "after=Y3Vyc29y" in pages.calls[1]
 
@@ -170,7 +175,7 @@ def test_get_paged_never_follows_the_same_link_twice(monkeypatch):
     again = _with_headers("[1]", "per_page=100&page=2")
     pages = _Pages(again, again, again, again)
     monkeypatch.setattr(subprocess, "run", pages)
-    assert GhCli("octo").get_paged("x", limit=300) == [1, 1]
+    assert GhCli("octo").get_paged("repos/octo/widget/things", limit=300) == [1, 1]
     assert len(pages.calls) == 2
 
 
@@ -650,7 +655,7 @@ def test_file_yes_exits_1_when_a_create_fails(muster, monkeypatch, capsys):
     ]
     state.mkdir()
     (state / "brief.json").write_text(json.dumps(Brief("agent", "h", "s", [], proposed, []).to_dict()))
-    monkeypatch.setattr(issues, "plan_issues", lambda brief, gh: [
+    monkeypatch.setattr(issues, "plan_issues", lambda brief, gh, repos=None, **options: [
         issues.PlannedIssue(p.repo, p.title, "body\n\n<!-- muster:abc -->", "<!-- muster:abc -->", None)
         for p in brief.proposed_issues
     ])
@@ -665,9 +670,12 @@ def test_file_yes_exits_1_when_a_create_fails(muster, monkeypatch, capsys):
     monkeypatch.setattr(
         issues, "file_issues", lambda planned, owner, yes: real(planned, owner, yes=yes, runner=fake_run)
     )
-    assert run("file", "--yes") == 1
-    assert "created 1 of 2 issues" in capsys.readouterr().err
     assert run("file") == 0  # a dry run creates nothing and is not a failure
+    out = capsys.readouterr().out
+    digest = out.split("--yes --plan ")[1].split()[0]
+    assert f"plan {digest}: 2 to create" in out
+    assert run("file", "--yes", "--plan", digest) == 1
+    assert "created 1 of 2 issues" in capsys.readouterr().err
 
 
 def test_rate_limit_errors_lose_their_per_request_tail(monkeypatch):

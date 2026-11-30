@@ -12,6 +12,13 @@ A collector loops over ctx.repos itself. It must:
     read, instead of raising and losing the other repos; pass check="<key
     prefix>" when only one of its checks for that repo failed, so the others
     can still resolve;
+  - pass any string that came from a repo (a file name from a listing, a
+    path found inside a file, a branch name) to ctx.gh inside a try of its
+    own: the wrapper refuses names it will not request, and one refused or
+    unreadable item must cost a scoped ctx.error, not the repo's other
+    findings;
+  - skip, with a ctx.error, any fetched file over a size cap before parsing
+    it, and keep the patterns that read file contents linear;
   - emit Findings with stable keys (see muster.models.Finding).
 """
 

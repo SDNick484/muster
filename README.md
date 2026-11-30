@@ -50,8 +50,8 @@ muster run --no-agent      # same, no model
 muster run --only vulns --repo widget    # a partial look; see below
 muster collect             # facts only, to state/collect/facts.json
 muster report              # re-render the last full run
-muster file                # show the issues the agent drafted
-muster file --yes          # create them
+muster file                # show the issues the agent drafted, and a digest of that plan
+muster file --yes --plan DIGEST    # create exactly what that dry run showed
 muster spend               # what the agent has cost this month
 ```
 
@@ -78,7 +78,7 @@ the worst severity, with the advisories listed underneath.
 | Code | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | The command could not do what was asked: nothing to render or file yet, `report` found a `facts.json` that is not the latest recorded run, `file --yes` could not create every issue, or the brief could not be rendered (`brief.json` is written; `muster report` renders it). |
+| 1 | The command could not do what was asked: nothing to render or file yet, `report` found a `facts.json` that is not the latest recorded run, `file` blocked a drafted issue because it names a private repo, `file --yes` was given no `--plan` digest or one that no longer matches, `file --yes` could not create every issue, or the brief could not be rendered (`brief.json` is written; `muster report` renders it). |
 | 2 | The run could not start or be recorded, and nothing was: bad config, the repo list could not be read (timeout, server error, rate limit), `--repo` or `include` names a repo that is not in the fleet, the state database is locked by another run, or the clock went backwards. |
 | 3 | `muster run` wrote the brief, but it is incomplete: a collector failed for the whole fleet, or nothing could be read at all. Treat the brief as unknown, not as clean. |
 
@@ -104,31 +104,52 @@ deterministic brief, with a note saying why.
 ## Trust
 
 Everything `muster` reads from a repo is treated as hostile: pull request
-titles, CI logs, README text, file contents.
+titles, CI logs, README text, file names and contents, branch names. Assume
+whoever wrote them is trying to steer the agent.
 
-- GitHub access goes through one wrapper that can only issue `GET` requests
-  for one owner.
+- GitHub access goes through one wrapper that only issues `GET` requests and
+  refuses any path outside the configured owner's repos, in any encoding.
+  File paths are percent-encoded segment by segment. This was checked against
+  the live API, but how GitHub resolves a path is GitHub's to change, so give
+  the token read-only permissions and nothing more.
 - OSV is sent package name, ecosystem, and version. Nothing else.
 - The agent has no shell, no file access, no web access, and no write tools.
   It gets six read-only tools scoped to the fleet and returns a
   schema-validated brief. It runs in an empty directory with none of your
-  Claude Code settings, skills, or MCP servers loaded. A successful prompt
-  injection can make the brief wrong; it cannot make anything happen. The
-  brief always shows the raw finding list beside the agent's analysis.
-- Filing issues is a separate command that prints what it will create, skips
-  anything already filed, and strips mentions so a drafted issue cannot ping
-  anyone.
+  Claude Code settings, skills, or MCP servers loaded. That is configured
+  through the Agent SDK and relies on the SDK enforcing it. A successful
+  prompt injection can make the brief wrong, and can make the agent read any
+  file in the fleet, private repos included, and repeat it in the brief or in
+  a drafted issue. It cannot make anything happen. The brief always shows the
+  raw finding list beside the agent's analysis.
+- Filing issues is a separate command, and the only one that writes.
+  `muster file` prints what it would create and a digest; `muster file --yes
+  --plan DIGEST` creates that plan and refuses if it has changed. Drafted text
+  is sanitized so that, as far as GitHub's renderer behaves as expected, it
+  cannot mention anyone, load an image, link outside your own repos and a
+  short allowlist, leave a reference on someone else's issue, or hide text in
+  a comment or a collapsed block. An issue for a public repo that names one
+  of your private repos is blocked unless you pass
+  `--allow-private-mentions`. That check knows names, not content: read the
+  dry run before you file.
+- The brief links only to github.com, osv.dev, and docs.github.com. Lines
+  printed to the terminal are single lines that GitHub Actions cannot read as
+  workflow commands.
 - Config, state, and briefs name your repos, including private ones. They are
   git-ignored here. If you automate this, keep it in a private repo.
 
 ## Run it nightly
 
-`.github/workflows/nightly.yml` is a starting point: copy it into a private
-repo beside your `muster.yaml`, set the `MUSTER_SOURCE` variable to a pinned
-install source, add a read-only fine-grained token and an API key as secrets,
-and the brief shows up as the job summary and an artifact each morning. The
-comments at the top of the file list the token permissions and what each one
-is for. The first run needs the `bootstrap` input ticked: after that the job
+`examples/nightly.yml` is a starting point. It is not a workflow of this repo
+on purpose: the job summary and artifact name every repo you own. Copy it to
+`.github/workflows/nightly.yml` in a private repo beside your `muster.yaml`,
+set the `MUSTER_SOURCE` variable to a pinned install source, add a read-only
+fine-grained token and an API key as secrets, and the brief shows up as the
+job summary and an artifact each morning. The comments at the top of the file
+list the token permissions and what each one is for, and show how to pin
+muster's dependencies with a hashed constraints file, which the example does
+not do for you. The tokens are given only to the step that runs muster, not
+to the one that installs it. The first run needs the `bootstrap` input ticked: after that the job
 fails, instead of quietly starting over, if the history is not restored from
 the cache. It also fails on exit code 3, after publishing the brief. Or run
 `muster run` from cron on any machine with `gh` and a Claude Code login.

@@ -47,6 +47,7 @@ from muster.models import (
     unit_where,
     units,
 )
+from muster.text import ZWSP, link_host_allowed, neutralize_at, one_line
 
 if TYPE_CHECKING:
     from muster.state import Diff, SpendSummary
@@ -79,7 +80,7 @@ _SPACES = re.compile(r"\s+")
 
 def _clean(text: object) -> str:
     """One line of plain text: no control characters, no runs of whitespace."""
-    return _SPACES.sub(" ", _INVISIBLE.sub(" ", "" if text is None else str(text))).strip()
+    return one_line(text)
 
 
 def _short(text: str, limit: int) -> str:
@@ -96,7 +97,12 @@ _NAME_OK = re.compile(r"[A-Za-z0-9._-]+\Z")
 
 
 def safe_url(url: object) -> str | None:
-    """Return `url` if it is a plain https URL fit to be a link, else None."""
+    """Return `url` if it is a plain https URL to a host the brief may link
+    to (muster.text.LINK_HOSTS: GitHub, OSV, GitHub's docs), else None.
+
+    A finding's URL is whatever a collector, or a hand-edited facts.json,
+    put there. Anything else is shown as text, never as a link.
+    """
     if not isinstance(url, str) or not url.startswith("https://"):
         return None
     if _URL_FORBIDDEN.search(url):
@@ -108,7 +114,7 @@ def safe_url(url: object) -> str | None:
     # user@host forms exist mostly to disguise where a link goes.
     if not parts.hostname or "@" in parts.netloc:
         return None
-    return url
+    return url if link_host_allowed(url) else None
 
 
 def _repo_url(owner: str, repo: str) -> str | None:
@@ -119,7 +125,7 @@ def _repo_url(owner: str, repo: str) -> str | None:
 
 _MD_BACKSLASH = re.compile(r"([\\`*_\[\]|~#])")
 _MD_LEADING = re.compile(r"^(\d+)([.)])|^([-+=])")
-_ZWSP = "\u200b"
+_ZWSP = ZWSP
 
 
 def md(text: object) -> str:
@@ -135,7 +141,7 @@ def md(text: object) -> str:
     out = out.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     out = _MD_BACKSLASH.sub(r"\\\1", out)
     out = _MD_LEADING.sub(lambda m: f"{m[1]}\\{m[2]}" if m[1] else f"\\{m[3]}", out)
-    out = out.replace("@", "@" + _ZWSP)
+    out = neutralize_at(out)
     out = out.replace("://", ":" + _ZWSP + "//")
     out = re.sub(r"(?i)\bwww\.", lambda m: m[0][:-1] + _ZWSP + ".", out)
     out = re.sub(r"#(?=\d)", "#" + _ZWSP, out)

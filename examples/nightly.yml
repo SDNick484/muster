@@ -1,5 +1,31 @@
-# Nightly roll call. Copy this into a PRIVATE repo that holds your muster.yaml:
-# the brief names every repo you own, including private ones.
+# Nightly roll call: an example, not a live workflow. It sits in examples/ so
+# that it can never run in muster's own repository. Copy it to
+# .github/workflows/nightly.yml in a PRIVATE repo that holds your muster.yaml:
+# the job summary and the artifact name every repo you own, private ones
+# included, and anyone who can read the repo can read both.
+#
+# Where the secrets go. The two tokens are given to the "Roll call" step and
+# to no other. The Install step runs code from PyPI (muster's dependencies and
+# theirs), and a step can read whatever is in its environment, so the tokens
+# are not in it.
+#
+# Pin what gets installed. MUSTER_SOURCE pins muster itself; its dependencies
+# are whatever pip resolves that night unless you pin them too. This example
+# does NOT do that for you. To do it, commit a constraints file with hashes
+# next to this workflow, generated on a machine you trust:
+#
+#   uv pip compile --generate-hashes --extra agent pyproject.toml -o muster.lock
+#
+# (run in a checkout of muster at the ref you pinned), and replace the one
+# `pip install` line in the Install step with:
+#
+#   pip install --require-hashes --no-deps -r muster.lock
+#   pip install --no-deps "muster[agent] @ $MUSTER_SOURCE"
+#
+# The first line installs only what the file lists, each wheel checked against
+# its hash. The second adds muster with no resolving. pip cannot hash-check a
+# git URL, so for that line the pin is the commit in MUSTER_SOURCE: use a full
+# commit SHA there, not a tag, since a tag can be moved.
 #
 # Repository variables (Settings, Secrets and variables, Actions, Variables):
 #   MUSTER_SOURCE  where pip installs muster from, pinned to a tag or commit.
@@ -10,8 +36,9 @@
 #                  Contents: read on that one repo) and keep the variable in
 #                  the same plain form; the Install step hands the token to
 #                  git for github.com without writing it into the URL.
-#                  Always pin (@tag or @sha): an unpinned install runs
-#                  whatever was pushed last with your tokens in scope.
+#                  Always pin (@sha, or @tag if you trust the tag to stay
+#                  put): an unpinned install runs whatever was pushed last,
+#                  and that code is what later holds your tokens.
 #
 # Secrets:
 #   MUSTER_GH_TOKEN    fine-grained PAT, owner's account, all repositories,
@@ -70,9 +97,8 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # No secret is set at the job level: see "Where the secrets go" above.
     env:
-      GH_TOKEN: ${{ secrets.MUSTER_GH_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       MUSTER_STATE_DIR: state
       NO_AGENT: ${{ inputs.no_agent && '--no-agent' || '' }}
     steps:
@@ -132,14 +158,21 @@ jobs:
             auth=$(printf 'x-access-token:%s' "$MUSTER_SOURCE_TOKEN" | base64 -w0)
             git config --global "http.https://github.com/.extraheader" "AUTHORIZATION: basic $auth"
           fi
+          # Dependencies are not pinned here. See "Pin what gets installed".
           pip install "muster[agent] @ $MUSTER_SOURCE"
           git config --global --unset-all "http.https://github.com/.extraheader" || true
 
       # Exit 3 means the brief was written but a collector could not check
       # the fleet (see the README). Keep going so the brief is published,
       # and fail the job at the end.
+      # The only step that holds the tokens. muster prints one line per
+      # message and breaks up anything that would read as a workflow command,
+      # so text from a repo cannot mask, annotate, or set outputs here.
       - name: Roll call
         id: muster
+        env:
+          GH_TOKEN: ${{ secrets.MUSTER_GH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           status=0
           muster run $NO_AGENT || status=$?

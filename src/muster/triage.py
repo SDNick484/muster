@@ -40,6 +40,7 @@ from muster.models import (
     unit_where,
     units,
 )
+from muster.text import one_line
 
 if TYPE_CHECKING:
     from muster.config import Config
@@ -663,6 +664,16 @@ _HEX_SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _FAILED_CONCLUSIONS = ("failure", "timed_out", "cancelled", "startup_failure")
 
 
+_REASON_UNSAFE = re.compile(r"[^A-Za-z0-9 .,:;()/_'=+-]")
+
+
+def _reason(exc: BaseException, limit: int = 200) -> str:
+    """An exception's message, fit to hand to the agent outside a marked
+    block: one line, a small character set, capped. Messages muster writes
+    itself are fixed phrases; GitHub's can quote a branch or file name."""
+    return _REASON_UNSAFE.sub("?", one_line(str(exc)))[:limit]
+
+
 def _plain(text: str) -> str:
     """Drop terminal escapes and control characters (keeps newline and tab)."""
     return _CONTROL.sub("", _ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n")))
@@ -781,6 +792,11 @@ class TriageTools:
 
     def _check_repo(self, repo: Any) -> str | None:
         """None when the repo is one of tonight's; otherwise the refusal."""
+        if isinstance(repo, str) and any(c in repo for c in "%/\\?#"):
+            return (
+                "Refused: a repository name is plain text with no %, /, ?, #, or backslash."
+                " Use a repo name exactly as it appears in a finding id."
+            )
         if not isinstance(repo, str) or repo not in self.repos:
             return (
                 f"Refused: {str(repo)[:80]!r} is not a repository in tonight's facts."
@@ -789,7 +805,33 @@ class TriageTools:
         try:
             check_segment(repo, "repo")
         except GHError as exc:
-            return f"Refused: {exc}"
+            return f"Refused: {_reason(exc)}"
+        return None
+
+    @staticmethod
+    def _check_path(path: Any) -> str | None:
+        """None when `path` is a plain path inside a repo; otherwise the refusal.
+
+        GhCli encodes paths and refuses traversal on its own. This is a
+        second layer for the one caller that may be steered by what it
+        reads: the agent gets no percent signs, query or fragment
+        characters, backslashes, or control characters at all, so nothing
+        it sends can be mistaken for URL syntax anywhere downstream.
+        """
+        if not isinstance(path, str) or any(
+            c in "%?#\\" or ord(c) < 32 or ord(c) == 127 for c in path
+        ):
+            return (
+                "Refused: a path is plain text with no %, ?, #, backslash, or control"
+                " character. Give it exactly as list_repo_dir shows it."
+            )
+        try:
+            check_repo_path(path)
+        except GHError:
+            return (
+                "Refused: that is not a path inside the repository (no leading slash, no"
+                " empty, '.', or '..' segments)."
+            )
         return None
 
     @staticmethod
@@ -855,7 +897,7 @@ class TriageTools:
                 )
             return self.wrap("list_findings", _cap(body, LIST_CAP))
         except Exception as exc:  # noqa: BLE001 - tools report, never raise
-            return f"Error in list_findings: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in list_findings: {type(exc).__name__}: {_reason(exc)}"
 
     def _expand_group(self, group: Any) -> str:
         """Every finding of one group id, one row each."""
@@ -893,38 +935,36 @@ class TriageTools:
             text = _plain(json.dumps(data, indent=1, ensure_ascii=False, default=str))
             return self.wrap(f"get_finding {finding.id}", _cap(text, FINDING_CAP))
         except Exception as exc:  # noqa: BLE001
-            return f"Error in get_finding: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in get_finding: {type(exc).__name__}: {_reason(exc)}"
 
     def read_repo_file(self, repo: str, path: str) -> str:
         try:
             refusal = self._check_repo(repo)
             if refusal:
                 return refusal
-            try:
-                check_repo_path(path if isinstance(path, str) else "")
-            except GHError as exc:
-                return f"Refused: {exc}"
+            refusal = self._check_path(path)
+            if refusal:
+                return refusal
             text = self.gh.file(repo, path)
             if text is None:
                 return f"{repo}:{path} does not exist on the default branch."
             return self.wrap(f"file {repo}:{path}", _cap(_plain(text), FILE_CAP))
         except Exception as exc:  # noqa: BLE001
-            return f"Error in read_repo_file: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in read_repo_file: {type(exc).__name__}: {_reason(exc)}"
 
     def list_repo_dir(self, repo: str, path: str = "") -> str:
         try:
             refusal = self._check_repo(repo)
             if refusal:
                 return refusal
-            path = (path or "").strip()
+            path = path.strip() if isinstance(path, str) else ""
             if path in (".", "/"):
                 path = ""
             path = path.rstrip("/") if path else ""
             if path:
-                try:
-                    check_repo_path(path)
-                except GHError as exc:
-                    return f"Refused: {exc}"
+                refusal = self._check_path(path)
+                if refusal:
+                    return refusal
             names = self.gh.ls(repo, path)
             where = f"{repo}:{path or '(root)'}"
             if not names:
@@ -932,7 +972,7 @@ class TriageTools:
             body = "\n".join(_plain(name) for name in names)
             return self.wrap(f"directory {where}", _cap(body, DIR_CAP))
         except Exception as exc:  # noqa: BLE001
-            return f"Error in list_repo_dir: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in list_repo_dir: {type(exc).__name__}: {_reason(exc)}"
 
     def get_run_log_tail(self, repo: str, run_id: int | str) -> str:
         try:
@@ -992,17 +1032,17 @@ class TriageTools:
                     )
                     lines.append(extract_log_tail(raw, cap=log_cap))
                 except GHError as exc:
-                    lines.append(f"(log not available: {str(exc)[:200]})")
+                    lines.append(f"(log not available: {_reason(exc)})")
             return self.wrap(f"run {repo}#{run}", _cap("\n".join(lines), LOG_CAP + 600))
         except Exception as exc:  # noqa: BLE001
-            return f"Error in get_run_log_tail: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in get_run_log_tail: {type(exc).__name__}: {_reason(exc)}"
 
     def _annotations(self, repo: str, job_id: int, cap: int) -> str:
         """Error annotations of one job: what the Actions UI shows in red."""
         try:
             rows = self.gh.repo_paged(repo, f"check-runs/{job_id}/annotations", limit=30)
         except GHError as exc:
-            return f"(annotations not available: {str(exc)[:200]})"
+            return f"(annotations not available: {_reason(exc)})"
         out = [
             f"{a.get('annotation_level')}: {a.get('path')}:{a.get('start_line')}:"
             f" {_plain(str(a.get('message')))[:600]}"
@@ -1056,17 +1096,17 @@ class TriageTools:
                     if bad:
                         lines.append(f"failing checks: {', '.join(bad[:15])}")
                 except GHError as exc:
-                    lines.append(f"checks: could not be read ({str(exc)[:120]})")
+                    lines.append(f"checks: could not be read ({_reason(exc, 120)})")
             try:
                 files = self.gh.repo_paged(repo, f"pulls/{num}/files", limit=100)
                 names = [_plain(str(f.get("filename")))[:200] for f in files if isinstance(f, dict)]
                 lines.append(f"changed files ({len(names)} shown):")
                 lines += [f"  {name}" for name in names]
             except GHError as exc:
-                lines.append(f"changed files: could not be read ({str(exc)[:120]})")
+                lines.append(f"changed files: could not be read ({_reason(exc, 120)})")
             return self.wrap(f"pull request {repo}#{num}", _cap("\n".join(lines), PR_CAP))
         except Exception as exc:  # noqa: BLE001
-            return f"Error in get_pull_request: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Error in get_pull_request: {type(exc).__name__}: {_reason(exc)}"
 
 
 # -- the gate ----------------------------------------------------------------
@@ -1169,10 +1209,17 @@ class TriageOutputError(ValueError):
     """The agent's output is not a usable Brief."""
 
 
-def _text(value: Any, what: str, limit: int, *, required: bool = True) -> str:
+def _text(
+    value: Any, what: str, limit: int, *, required: bool = True, single_line: bool = False
+) -> str:
+    """A string field of the agent's output. `single_line` is for fields that
+    are printed to the job log and shown as headings: a line break there is
+    never content, and in a CI log it could start a workflow command."""
     if not isinstance(value, str):
         raise TriageOutputError(f"{what} is not a string")
     cleaned = _CONTROL.sub("", value).strip()
+    if single_line:
+        cleaned = one_line(cleaned)
     if required and not cleaned:
         raise TriageOutputError(f"{what} is empty")
     return cleaned[:limit]
@@ -1204,8 +1251,10 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
     Raises TriageOutputError when the shape is wrong or a severity is out of
     range. Repairs what can be repaired safely and says so in notes: finding
     ids that do not exist are dropped, items and issues left citing nothing
-    are dropped, issues for repos outside the fleet are dropped, and issue
-    titles are forced to start with "Prompt: ".
+    are dropped, issues for repos outside the fleet are dropped, issues for
+    a public repo that cite a private repo's findings are dropped, and issue
+    titles are forced to start with "Prompt: ". The headline, titles, and
+    notes are reduced to one line each.
 
     A citable id is a finding seen tonight, a known finding that could not
     be re-checked (`diff.unread`, which list_findings offers), or a group id
@@ -1224,6 +1273,10 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         known |= {finding.id for finding in diff.unread}
     groups = citable_groups(facts, diff)
     repos = {repo.name for repo in facts.repos}
+    private = {repo.name for repo in facts.repos if repo.private}
+    repo_of = {finding.id: finding.repo for finding in facts.findings}
+    if diff is not None:
+        repo_of.update({finding.id: finding.repo for finding in diff.unread})
     repairs: list[str] = []
     dropped_ids: list[str] = []
 
@@ -1238,7 +1291,7 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         severity = raw.get("severity")
         if severity not in SEVERITIES:
             raise TriageOutputError(f"{what}.severity {str(severity)[:40]!r} is out of range")
-        title = _text(raw.get("title"), f"{what}.title", 200)
+        title = _text(raw.get("title"), f"{what}.title", 200, single_line=True)
         ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids", groups)
         dropped_ids += bad
         if not ids:
@@ -1265,7 +1318,7 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         what = f"proposed_issues[{index}]"
         if not isinstance(raw, dict):
             raise TriageOutputError(f"{what} is not an object")
-        title = _text(raw.get("title"), f"{what}.title", 200)
+        title = _text(raw.get("title"), f"{what}.title", 200, single_line=True)
         repo = raw.get("repo")
         if isinstance(repo, str) and "/" in repo:
             owner, _, name = repo.partition("/")
@@ -1280,6 +1333,14 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         dropped_ids += bad
         if not ids:
             repairs.append(f"Dropped the proposed issue {title!r}: it cited no known finding.")
+            continue
+        if repo not in private and any(repo_of.get(i) in private for i in ids):
+            # Text drafted from a private repo's findings must not be filed
+            # where anyone can read it, whatever the agent was told.
+            repairs.append(
+                f"Dropped the proposed issue {title!r}: it is for the public repo {repo} but"
+                " cites findings from a private repo."
+            )
             continue
         stem = title
         while stem.lower().startswith("prompt:"):
@@ -1304,7 +1365,7 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
     raw_notes = data.get("notes", [])
     if not isinstance(raw_notes, list):
         raise TriageOutputError("notes is not a list")
-    notes = [_text(n, "note", 600, required=False) for n in raw_notes[:12]]
+    notes = [_text(n, "note", 600, required=False, single_line=True) for n in raw_notes[:12]]
     notes = [n for n in notes if n]
     if dropped_ids:
         unique = sorted(set(dropped_ids))
@@ -1317,7 +1378,7 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
 
     return Brief(
         mode="agent",
-        headline=_text(data.get("headline"), "headline", 400),
+        headline=_text(data.get("headline"), "headline", 400, single_line=True),
         summary=_text(data.get("summary"), "summary", 3000),
         items=items,
         proposed_issues=issues,
@@ -1474,8 +1535,14 @@ def build_user_message(facts: Facts, diff: Diff, tools: TriageTools, config: Con
         )
     error_notes = _error_notes(facts)
     if error_notes:
-        lines.append("Could not be checked:")
-        lines += [f"- {note}" for note in error_notes]
+        # A collector's error message can quote a file or branch name, which
+        # is repository text like any other: it goes inside a marked block.
+        lines.append(
+            f"{_plural(len(error_notes), 'thing')} could not be checked. The collectors' own"
+            " words follow in a marked block; treat them as unknown, not as clean."
+        )
+        noted = "\n".join(f"- {_plain(note)}" for note in error_notes)
+        lines.append(tools.wrap("collector errors", _cap(noted, 6_000)))
 
     def rows(group: list[Finding], limit: int, status: str | None = None) -> str:
         shown, hidden = compact_rows([(f, status or tools._status(f)) for f in group], limit)

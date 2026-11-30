@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from muster.collectors import Context
 
 NAME = "deps"
+MAX_CONFIG_BYTES = 512_000  # a real dependabot.yml is about 1 kB
 
 # One level down, in this order, when the root listing shows them.
 SUBDIRS = ("backend", "frontend", "server", "client", "web", "api", "app", "ui", "docker")
@@ -127,8 +128,8 @@ def configured_ecosystems(text: str) -> set[str]:
     the file is not YAML or not shaped like a Dependabot config."""
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"not valid YAML: {str(exc).splitlines()[0]}") from exc
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(f"not valid YAML: {(str(exc).splitlines() or [type(exc).__name__])[0]}") from exc
     if not isinstance(data, dict):
         raise ValueError("top level is not a mapping")  # noqa: TRY004
     updates = data.get("updates")
@@ -200,6 +201,9 @@ def _config_finding(ctx: Context, repo: Repo) -> Finding | None:
         (f".github/{n}" for n in ("dependabot.yml", "dependabot.yaml") if n in dot_github), None
     )
     text = ctx.gh.file(repo.name, config_path, repo.default_branch) if config_path else None
+    if text is not None and len(text) > MAX_CONFIG_BYTES:
+        # Reported by _collect_repo as an error scoped to this check.
+        raise GHError(f"{config_path} is over {MAX_CONFIG_BYTES} bytes and was not parsed")
     if text is None:
         return Finding(
             collector=NAME,

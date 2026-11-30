@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from muster.gh import GHError, check_repo_path, check_segment
+from muster.gh import GHError, check_ref, check_repo_path, check_segment
 
 
 class FakeGH:
@@ -73,6 +73,8 @@ class FakeGH:
     def file(self, repo: str, path: str, ref: str | None = None) -> str | None:
         check_segment(repo, "repo")
         check_repo_path(path)
+        if ref:
+            check_ref(ref)
         self.calls.append(("file", f"{repo}:{path}", None))
         return self.files.get((repo, path))
 
@@ -80,6 +82,8 @@ class FakeGH:
         check_segment(repo, "repo")
         if path:
             check_repo_path(path)
+        if ref:
+            check_ref(ref)
         self.calls.append(("ls", f"{repo}:{path}", None))
         prefix = f"{path.rstrip('/')}/" if path else ""
         names: set[str] = set()

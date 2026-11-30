@@ -64,6 +64,11 @@ Errors
     is recorded and no vulnerability findings are returned, so the state
     layer leaves old ones as "could not check" instead of resolving them.
     A lockfile that cannot be read or parsed is a ctx.error for that repo.
+    So is a file over the size limits (MAX_LOCKFILE_BYTES for lockfiles,
+    MAX_TEXT_BYTES for requirements files and manifests), which is skipped
+    unparsed, and a repo with more than MAX_PINS_PER_REPO pinned packages,
+    of which only that many are checked. An OSV answer over
+    OSV_MAX_BATCH_BYTES or OSV_MAX_DETAIL_BYTES is treated as unreachable.
 
 Volume
     A package many versions behind can have dozens of advisories. Each one
@@ -112,6 +117,18 @@ OSV_BATCH_SIZE = 1000
 OSV_ATTEMPTS = 2
 OSV_RETRY_DELAY = 1.0  # seconds; tests set this to 0
 OSV_MAX_PAGES = 5
+# Answers are read up to these sizes and no further. A real querybatch
+# answer is ids and dates (well under 1 MB for a full batch); the largest
+# advisories are a few hundred kB.
+OSV_MAX_BATCH_BYTES = 32_000_000
+OSV_MAX_DETAIL_BYTES = 8_000_000
+
+# Files larger than these are not parsed. The largest lockfile in a 45-repo
+# fleet was a 630 kB uv.lock; package-lock.json files of a few MB exist.
+MAX_LOCKFILE_BYTES = 16_000_000
+MAX_TEXT_BYTES = 2_000_000  # requirements files and manifests
+MAX_REQ_SPEC_CHARS = 500  # a longer requirement line is not a pin
+MAX_PINS_PER_REPO = 20_000  # distinct packages
 
 PYPI = "PyPI"
 NPM = "npm"
@@ -356,9 +373,11 @@ def parse_requirements(text: str) -> Requirements:
             continue  # -e, -c, --extra-index-url, --find-links, and friends
         result.declared += 1
         line = _REQ_HASH.sub("", line + " ").strip()
-        spec = line.split(";", 1)[0].strip()
-        if "@" in spec or "://" in spec:
-            continue  # direct URL or VCS reference
+        # Single spaces only: _REQ_LINE has adjacent optional-whitespace
+        # groups, which backtrack quadratically over a long run of blanks.
+        spec = " ".join(line.split(";", 1)[0].split())
+        if "@" in spec or "://" in spec or len(spec) > MAX_REQ_SPEC_CHARS:
+            continue  # direct URL or VCS reference, or nothing a pin looks like
         match = _REQ_LINE.match(spec)
         if not match or "*" in match.group("version"):
             continue
@@ -584,12 +603,16 @@ def scan_repo(ctx: Context, repo: Repo) -> RepoScan:
 
     cache: dict[str, str | None] = {}
 
-    def read(path: str) -> str | None:
+    def read(path: str, limit: int = MAX_TEXT_BYTES) -> str | None:
         if path not in cache:
             try:
                 cache[path] = gh.file(repo.name, path, ref)
             except GHError as exc:
                 ctx.error(NAME, repo.name, f"cannot read {path}: {exc}")
+                cache[path] = None
+            text = cache[path]
+            if text is not None and len(text) > limit:
+                ctx.error(NAME, repo.name, f"{path} is over {limit} bytes and was not parsed")
                 cache[path] = None
         return cache[path]
 
@@ -599,13 +622,13 @@ def scan_repo(ctx: Context, repo: Repo) -> RepoScan:
         for name in names:
             path = prefix + name
             if name in _LOCK_PARSERS:
-                text = read(path)
+                text = read(path, MAX_LOCKFILE_BYTES)
                 if text is None:
                     continue
                 try:
                     pins = _LOCK_PARSERS[name](text)
-                except ValueError as exc:
-                    ctx.error(NAME, repo.name, f"cannot parse {path}: {exc}")
+                except (ValueError, RecursionError) as exc:
+                    ctx.error(NAME, repo.name, f"cannot parse {path}: {str(exc) or type(exc).__name__}")
                     continue
                 scan.lockfiles.append(path)
                 scan.locked.update(pin.ecosystem for pin in pins)
@@ -636,6 +659,15 @@ def scan_repo(ctx: Context, repo: Repo) -> RepoScan:
     # another file pins something.
     for ecosystem in scan.locked:
         scan.declared.pop(ecosystem, None)
+    if len(scan.installed) > MAX_PINS_PER_REPO:
+        ctx.error(
+            NAME,
+            repo.name,
+            f"{len(scan.installed)} pinned packages, more than the {MAX_PINS_PER_REPO} muster"
+            " checks per repo; the rest were not checked",
+        )
+        for key in sorted(scan.installed)[MAX_PINS_PER_REPO:]:
+            del scan.installed[key]
     return scan
 
 
@@ -670,6 +702,15 @@ def _read_requirements(scan: RepoScan, read: Any, path: str) -> None:
 # -- OSV -----------------------------------------------------------------------
 
 
+@dataclass
+class _Answer:
+    status_code: int
+    content: bytes
+
+    def json(self) -> Any:
+        return json.loads(self.content)
+
+
 class OSV:
     """The two OSV calls this collector makes, with an in-run cache."""
 
@@ -677,23 +718,30 @@ class OSV:
         self.http = http
         self._details: dict[str, dict[str, Any] | None] = {}
 
-    def _request(self, method: str, path: str, body: Any = None) -> httpx.Response:
+    def _request(self, method: str, path: str, body: Any = None, *, limit: int) -> _Answer:
+        """One OSV call. The body is read up to `limit` bytes and no further:
+        an answer larger than that is not one muster knows how to use."""
         last = "no attempt made"
         for attempt in range(OSV_ATTEMPTS):
             if attempt:
                 time.sleep(OSV_RETRY_DELAY)
             try:
-                if method == "POST":
-                    response = self.http.post(f"{OSV_API}{path}", json=body)
-                else:
-                    response = self.http.get(f"{OSV_API}{path}")
+                with self.http.stream(method, f"{OSV_API}{path}", json=body) as response:
+                    status = response.status_code
+                    if status >= 500 or status == 429:
+                        last = f"HTTP {status}"
+                        continue
+                    chunks: list[bytes] = []
+                    size = 0
+                    for chunk in response.iter_bytes():
+                        size += len(chunk)
+                        if size > limit:
+                            raise OSVError(f"an answer over {limit} bytes; not read")
+                        chunks.append(chunk)
             except httpx.HTTPError as exc:
                 last = f"{type(exc).__name__}: {exc}"
                 continue
-            if response.status_code >= 500 or response.status_code == 429:
-                last = f"HTTP {response.status_code}"
-                continue
-            return response
+            return _Answer(status, b"".join(chunks))
         raise OSVError(last)
 
     def query(self, packages: list[tuple[str, str, str]]) -> dict[tuple[str, str, str], list[str]]:
@@ -715,12 +763,14 @@ class OSV:
                     if token:
                         query["page_token"] = token
                     queries.append(query)
-                response = self._request("POST", "/v1/querybatch", {"queries": queries})
+                response = self._request(
+                    "POST", "/v1/querybatch", {"queries": queries}, limit=OSV_MAX_BATCH_BYTES
+                )
                 if response.status_code != 200:
                     raise OSVError(f"querybatch answered HTTP {response.status_code}")
                 try:
                     results = response.json().get("results")
-                except (ValueError, AttributeError) as exc:
+                except (ValueError, AttributeError, RecursionError) as exc:
                     raise OSVError("querybatch answered with something that is not JSON") from exc
                 if not isinstance(results, list) or len(results) != len(chunk):
                     raise OSVError("querybatch answer does not line up with the queries")
@@ -740,7 +790,7 @@ class OSV:
             return self._details[vuln_id]
         if not re.match(r"^[A-Za-z0-9._:-]+$", vuln_id):
             raise OSVError("OSV returned an advisory id with unexpected characters")
-        response = self._request("GET", f"/v1/vulns/{vuln_id}")
+        response = self._request("GET", f"/v1/vulns/{vuln_id}", limit=OSV_MAX_DETAIL_BYTES)
         if response.status_code == 404:
             detail = None
         elif response.status_code != 200:
@@ -748,7 +798,7 @@ class OSV:
         else:
             try:
                 detail = response.json()
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise OSVError("advisory lookup answered with something that is not JSON") from exc
             if not isinstance(detail, dict):
                 detail = None

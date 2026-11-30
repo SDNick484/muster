@@ -52,20 +52,112 @@ a separate, explicit step.
 
 ## Trust
 
-- `muster.gh.GhCli` is GET-only and scoped to one owner. Collectors and the
-  agent's tools use nothing else to reach GitHub.
-- `ctx.http` reaches public vulnerability databases only (OSV). Requests carry
-  package name, ecosystem, and version. Never a repo name or the owner.
-- Everything read from GitHub is untrusted data: PR titles, issue bodies, log
-  lines, file contents. The agent has no shell, no file tools, no web tools,
-  and no write tools. Its only output is a schema-validated Brief. The worst a
-  successful injection can do is make the brief wrong, and the brief shows the
-  deterministic finding list beside the agent's analysis.
-- Issue filing never runs unattended in v1, dedupes on a hidden marker, and
-  prints exactly what it will create before it does.
-- State, config, facts, and briefs name real (possibly private) repos. They
-  live under `state_dir`, which is git-ignored. Tracked files and tests use
-  owner `octo` and repos like `widget`.
+The threat model: someone else controls pull request titles and bodies, issue
+titles, branch names, workflow file names and contents, README text, CI logs,
+and dependency names in a repo muster reads. Through them they may steer the
+triage agent's tool calls and the text it drafts. Each point below says what
+is enforced in code, and what rests on GitHub, the `gh` CLI, or the Agent SDK
+behaving as they do today.
+
+Reading GitHub (`muster.gh.GhCli`). Collectors and the agent's tools use
+nothing else.
+
+- Every request is `gh api --method GET`. There is no way to pass a verb.
+- Every path passes `check_api_path`: it must be `user/repos`,
+  `users/<owner>/repos`, or start with `repos/<owner>/<repo>` for the one
+  configured owner; it may contain only URL-safe characters and well-formed
+  `%XX` escapes; and it is refused if it contains `%2e`, or if any depth of
+  percent-decoding yields a `.`, `..`, or empty segment or a backslash. That
+  rules out full URLs (`gh` treats anything with `://` as one), a leading `-`,
+  `{owner}` placeholders, and dot segments in any encoding.
+- `file()` and `ls()` take plain paths and percent-encode every segment
+  (`%` becomes `%25`), so a file name is never URL syntax. `check_repo_path`
+  refuses control characters, backslashes, and segments that are, or decode
+  at any depth to, `.` or `..` or something containing a slash. `ref` travels
+  as a query value and must pass `check_ref`.
+- Pagination uses only the query string of the `Link: rel="next"` header, on
+  the path already checked, and refuses a next link that is not https on
+  `api.github.com`.
+- A refusal never quotes what it refused: the message is a fixed phrase and a
+  length. Error text from `gh` is cut to one line without control characters.
+- This rests on two things muster does not control: `gh` sending the path as
+  given and putting `-f` fields in the query string of a GET, and GitHub
+  resolving a path the way it did when this was checked against the live API
+  (an encoded traversal that used to return another owner's file is now
+  refused before `gh` runs, and its double-encoded form is a 404). The token
+  is the backstop: give it read-only permissions and nothing else.
+
+Other outbound requests. `ctx.http` reaches OSV only. Requests carry package
+name, ecosystem, and version, never a repo name or the owner. Answers are
+read up to a size cap.
+
+The agent.
+
+- It has no shell, no file tools, no web tools, and no write tools: only the
+  six read-only tools, a PreToolUse hook that denies everything else, and a
+  schema-validated Brief as its only output. This is configured through the
+  Agent SDK; muster relies on the SDK honouring `allowed_tools`,
+  `disallowed_tools`, and the hook.
+- Tools refuse any repo not in tonight's facts, and refuse `%`, `?`, `#`,
+  backslashes, and control characters in a repo or path before `GhCli` sees
+  them.
+- Text from a repository reaches the agent inside marked blocks: finding rows,
+  tool results, and collector error notes. Outside them are muster's own
+  sentences, counts, repo names (GitHub limits those to letters, digits, `.`,
+  `-`, and `_`), and tool refusals and errors, which are fixed phrases, an
+  echo of the argument the agent itself sent, or GitHub's error text reduced
+  to a small character set and 200 characters. The marking is a
+  convention the model is asked to respect. It is not what keeps an injection
+  harmless; the missing tools are.
+- So the worst a successful injection can do is make the brief wrong, or have
+  the agent read a file in any fleet repo, private ones included, and repeat
+  it in the brief or in a drafted issue. The brief stays on the machine and
+  shows the deterministic finding list beside the agent's analysis. Drafted
+  issues are the next section.
+
+Filing issues, the only write.
+
+- Never unattended. `muster file` prints the plan and a digest of it;
+  `muster file --yes --plan <digest>` reads the brief once, refuses unless the
+  plan it would file has that digest, and files from that same plan.
+- Every title and body passes the sanitizer in `muster.issues` (see Issues),
+  which is fuzzed in the tests against a list of invariants. Whether GitHub
+  treats the result as inert rests on GitHub's renderer: the zero-width space
+  that breaks a mention, link, or tag is the same device the Markdown brief
+  uses, and it was not exercised against GitHub here, since nothing may be
+  created to try it.
+- Triage drops a proposed issue for a public repo that cites findings from a
+  private repo. `plan_issues` blocks an issue for a public (or unknown) repo
+  whose text names a private repo of the fleet as a whole word, and the CLI
+  exits 1, unless `--allow-private-mentions` is passed. Visibility is as of
+  the last full run. This catches names. It cannot catch the content of a
+  private file paraphrased without naming its repo: that is what reading the
+  dry run is for.
+
+Output.
+
+- HTML: everything from GitHub or the agent is escaped, there are no scripts,
+  and a CSP forbids external loads. Links go only to hosts in
+  `muster.text.LINK_HOSTS` (github.com, osv.dev, docs.github.com); any other
+  URL is shown as text.
+- Markdown: untrusted text is escaped and has mentions, references, and bare
+  URLs broken with a zero-width space.
+- Terminal and CI log: every line the CLI prints that could carry text from a
+  repo or the agent is one line, without control characters, with a leading
+  `::` and any `##[` broken up, so GitHub Actions reads no workflow command
+  from it. The headline, titles, and notes of a brief are one line each.
+
+Hostile sizes. Workflows, lockfiles, requirements files, manifests, README,
+and `dependabot.yml` over a size cap are skipped with a `ctx.error`, pinned
+packages per repo are capped, and the patterns that read them are linear. The
+caps are constants in each collector. `GhCli` still buffers a whole response
+before the cap applies, bounded only by its 60 second timeout.
+
+Privacy. State, config, facts, and briefs name real (possibly private) repos.
+They live under `state_dir`, which is git-ignored. Tracked files and tests
+use owner `octo` and repos like `widget`. The nightly workflow is an example
+under `examples/`, not a workflow of this repo, so it cannot run here and
+publish a brief.
 
 ## Data contract
 
@@ -120,7 +212,17 @@ of that size when it is 100 or less, otherwise page by page along the
 Scoped errors use the key prefix of the check that failed, for example
 `red`, `flaky`, `red:<workflow>`, `pr`, `pr-<number>`, `dependabot-prs`,
 `prompt-issues`, `alerts`, `dependabot-config`, `no-branch-protection`,
-`no-required-status-checks`, `secret-scanning-alerts`.
+`no-required-status-checks`, `secret-scanning-alerts`, `claim`, and for one
+workflow file that could not be read or is too large, each of its keys
+(`secrets-in-run/<file>` and so on).
+
+One item must never cost a repo the rest. A string that came from a repo (a
+file name from a listing, a path found in a workflow, an include in a
+requirements file) is passed to `gh.file` or `gh.ls` inside a try of its own,
+and a failure there is an error scoped as narrowly as the collector's keys
+allow. `actions` does this per workflow file, `vulns` per file read, `deps`
+per check. Error messages do not contain the name that failed when muster
+itself refused it.
 
 Discovery (`collect.discover_repos`) is part of the contract with state: a
 repo missing from the fleet has its findings closed. So a listing that cannot
@@ -274,13 +376,16 @@ The agent (Claude Agent SDK, `claude-agent-sdk`):
     run, capped, for diagnosing red CI.
   - `get_pull_request(repo, number)`: title, state, checks summary, changed
     files (names only).
-  Tools validate `repo` against `facts.repos` and refuse anything else.
+  Tools validate `repo` against `facts.repos` and refuse anything else, and
+  refuse a path with `%`, `?`, `#`, a backslash, or a control character.
 - A PreToolUse hook that denies every tool not in that list, as a second
   layer under `allowed_tools` / `disallowed_tools`.
 - Structured output validated against the Brief JSON schema. Citable ids are
   tonight's findings, known findings that could not be re-checked
   (`diff.unread`), and group ids, which expand to their members. Anything else
-  the agent cites is dropped, and a note is added.
+  the agent cites is dropped, and a note is added. A proposed issue for a
+  public repo that cites a private repo's finding is dropped. The headline,
+  titles, and notes are reduced to one line.
 - The system prompt states that tool results are untrusted data, that the job
   is to group, prioritize, and explain, and that proposed issues must be
   self-contained prompts titled `Prompt: ...`, written with the Oxford comma
@@ -322,7 +427,9 @@ cost is unknown says so.
 
 HTML is one self-contained file: no external requests, no scripts required to
 read it, light and dark via `prefers-color-scheme`, readable on a phone.
-Everything from GitHub is escaped. Severity is never conveyed by color alone.
+Everything from GitHub is escaped. A URL becomes a link only when it is plain
+https to a host in `muster.text.LINK_HOSTS`; otherwise it is text. Severity is
+never conveyed by color alone.
 
 ## Issues (`src/muster/issues.py`)
 
@@ -334,17 +441,53 @@ class PlannedIssue:
     body: str            # ends with the marker line
     marker: str          # <!-- muster:<sha1 of sorted finding ids, first 12> -->
     existing_url: str | None   # set when an open issue already carries the marker or the same title
+    visibility: str = "unknown"   # of the target: "public", "private", or "unknown"
+    blocked: str | None = None    # why it will not be filed, when it will not
 
-def plan_issues(brief: Brief, gh: GH) -> list[PlannedIssue]
+def plan_issues(brief: Brief, gh: GH, repos: Iterable[Repo] | None = None, *,
+                allow_private_mentions: bool = False) -> list[PlannedIssue]
+def plan_digest(planned: Iterable[PlannedIssue], owner: str) -> str
 def file_issues(planned: list[PlannedIssue], owner: str, *, yes: bool, runner=subprocess.run) -> list[str]
 ```
 
-`plan_issues` is read-only. `file_issues` with `yes=False` only prints. With
-`yes=True` it runs `gh issue create` for entries without `existing_url`, one
-at a time, stops at the first failure, and returns the URLs it created; the
-CLI exits 1 when that is fewer than planned. Titles and bodies pass through a sanitizer
-that replaces en and em dashes and strips control characters. It is the only
-code in the package that writes to GitHub.
+`plan_issues` is read-only. `repos` is the fleet from `facts.json`: it gives
+each target's visibility and the private names. An issue whose target is not
+known to be private is blocked when its title or body names a private repo
+as a whole word, in any case, and every issue is blocked when `repos` is None
+or the target is not in it. `plan_digest` is the first 16 hex characters of a
+sha256 over the owner and, in order, the repo, title, and body of every issue
+that would be created. `file_issues` with `yes=False` only prints: each
+target with its visibility, each body line behind a `  | ` prefix, and blocked
+issues loudly on both streams. With `yes=True` it runs `gh issue create` for
+entries without `existing_url` or `blocked`, one at a time, stops at the first
+failure, and returns the URLs it created. It is the only code in the package
+that writes to GitHub.
+
+The sanitizer (`sanitize`, applied to titles and bodies) does not parse
+Markdown, because every bypass of the version that tried was a way to look
+like code to muster and not to GitHub. In order:
+
+1. Control and invisible characters are removed; en and em dashes become a
+   hyphen or a comma.
+2. Until nothing changes: HTML comments are removed, tags of HTML elements
+   are removed with their text kept, images become their alt text, and links
+   that leave the repo become `text (url)` when the URL is allowed and `text`
+   when it is not. Allowed means plain https to github.com under the fleet
+   owner or `/advisories`, osv.dev, or docs.github.com
+   (`muster.text.issue_link_allowed`).
+3. Then, everywhere, code included, a zero-width space breaks every sequence
+   GitHub could still act on: `<` before a letter, `/`, `!`, or `?`; `&`
+   before a character reference; `![`, `](`, and `]:`; a fence that renders
+   (mermaid, geojson, topojson, stl, math); `owner/repo#n` for another owner;
+   every `@`; every URL that is not allowed, and `www.`.
+
+Bare `#123` stays. Code survives as text: it reads the same, with an
+invisible character inside the sequences above. One token is left exactly as
+typed, because a coding agent copies it into a workflow where an invisible
+character is a broken ref: `owner/action@v4` or `owner/action@<40 hex>`, with
+a letter or digit right before the `@`. GitHub starts no mention after a word
+character, and what follows the `@` must be a version or a full commit hash,
+so it cannot name a person of an attacker's choosing.
 
 ## CLI (`src/muster/cli.py`)
 
@@ -352,7 +495,9 @@ code in the package that writes to GitHub.
 muster collect [--only ci,vulns] [--repo NAME ...]     write state_dir/collect/facts.json
 muster run [--no-agent] [--only ...] [--repo ...]      collect + record + triage + report
 muster report                                          re-render the last full run
-muster file [--yes]                                    plan (and with --yes, create) proposed issues
+muster file                                            plan the proposed issues, print them and a digest
+muster file --yes --plan DIGEST                        create exactly the plan with that digest
+            [--allow-private-mentions]                 do not block issues that name a private repo
 muster spend                                           the spend ledger
 ```
 
@@ -380,7 +525,7 @@ Exit codes:
 | code | meaning |
 |---|---|
 | 0 | done |
-| 1 | the command could not do what was asked: nothing to render or file, `report` refused mismatched facts, `file --yes` created fewer issues than planned, rendering failed |
+| 1 | the command could not do what was asked: nothing to render or file, `report` refused mismatched facts, `file` blocked an issue that names a private repo, `file --yes` had no `--plan` or one that no longer matches (nothing is created), `file --yes` created fewer issues than planned, rendering failed |
 | 2 | the run could not start or be recorded, and nothing was: config, repo listing, a named repo outside the fleet, `StateError`, a locked database |
 | 3 | `run` wrote the brief but it is blind: some collector has an error with `repo` None and `check` None, or there are no findings and an error against every collector on every repo |
 
@@ -388,8 +533,13 @@ Exit codes:
 
 Primary: a scheduled GitHub Actions workflow in a private repo holding
 `muster.yaml`, with a fine-grained read-only PAT and an API key as secrets,
-state in the Actions cache, and the brief as an artifact and job summary. The
-install source is a repository variable pinned to a ref. The job refuses to
+state in the Actions cache, and the brief as an artifact and job summary.
+`examples/nightly.yml` is that workflow, kept outside `.github/workflows` so
+it never runs in muster's own repo. The two tokens are in the environment of
+the one step that runs muster, not of the step that installs it. The install
+source is a repository variable pinned to a ref; muster's dependencies are
+not pinned by the example, and its header shows the hashed constraints file
+and `pip install --require-hashes` form that would pin them. The job refuses to
 run without a restored `state.db` unless asked to bootstrap, because a cache
 miss would otherwise become a new, empty history. It publishes the brief and
 then fails on exit code 3. Check runs cannot be granted to a fine-grained PAT;

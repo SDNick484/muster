@@ -18,6 +18,7 @@ from muster.issues import (
     sanitize_body,
     sanitize_title,
 )
+from muster.models import Repo
 from muster.testing import FakeGH
 from muster.triage import Brief, ProposedIssue
 
@@ -32,6 +33,7 @@ ESC = chr(27)
 
 IDS = ["actions:widget:unpinned-actions", "deps:widget:dependabot-config"]
 ISSUES = "repos/octo/widget/issues"
+FLEET = [Repo(name="widget"), Repo(name="gadget"), Repo(name="vault", private=True)]
 
 
 def brief_with(*issues: ProposedIssue) -> Brief:
@@ -119,16 +121,26 @@ def test_sanitize_dashes_and_control_characters(raw, clean):
 @pytest.mark.parametrize(
     ("raw", "clean"),
     [
-        ("cc @octocat please", "cc `@octocat` please"),
-        ("@octocat at the start", "`@octocat` at the start"),
-        ("ask @octo/maintainers.", "ask `@octo/maintainers`."),
-        ("(@someone-else)", "(`@someone-else`)"),
-        ("mail a@example.com", "mail a@example.com"),
+        ("cc @octocat please", f"cc @{ZERO_WIDTH}octocat please"),
+        ("@octocat at the start", f"@{ZERO_WIDTH}octocat at the start"),
+        ("ask @octo/maintainers.", f"ask @{ZERO_WIDTH}octo/maintainers."),
+        ("(@someone-else)", f"(@{ZERO_WIDTH}someone-else)"),
+        ("mail a@example.com", f"mail a@{ZERO_WIDTH}example.com"),
+        # The one token left as typed: a pinned `uses:` reference.
         ("uses actions/checkout@v4", "uses actions/checkout@v4"),
-        ("already `@quoted` here", "already `@quoted` here"),
-        ("run `pip install x` then ping @bob", "run `pip install x` then ping `@bob`"),
-        ("```python\n@pytest.fixture\ndef f(): ...\n```\nthanks @bob", "```python\n@pytest.fixture\ndef f(): ...\n```\nthanks `@bob`"),
-        ("a lone @ sign and 2 @ 3", "a lone @ sign and 2 @ 3"),
+        ("uses: octo/tools/setup@v1.2.3", "uses: octo/tools/setup@v1.2.3"),
+        (f"uses: a/b@{'0123456789abcdef' * 2}01234567", f"uses: a/b@{'0123456789abcdef' * 2}01234567"),
+        # Not that token: a branch, a name after a non-word character, a bare name.
+        ("uses: a/b@main", f"uses: a/b@{ZERO_WIDTH}main"),
+        ("a/b.@v4 a/b_@v4 a/b-@v4", f"a/b.@{ZERO_WIDTH}v4 a/b_@{ZERO_WIDTH}v4 a/b-@{ZERO_WIDTH}v4"),
+        ("checkout@v4 and a/b@v4x", f"checkout@{ZERO_WIDTH}v4 and a/b@{ZERO_WIDTH}v4x"),
+        # Code is no exemption: muster cannot know what GitHub will treat as code.
+        ("already `@quoted` here", f"already `@{ZERO_WIDTH}quoted` here"),
+        (
+            "```python\n@pytest.fixture\ndef f(): ...\n```\nthanks @bob",
+            f"```python\n@{ZERO_WIDTH}pytest.fixture\ndef f(): ...\n```\nthanks @{ZERO_WIDTH}bob",
+        ),
+        ("a lone @ sign", f"a lone @{ZERO_WIDTH} sign"),
     ],
 )
 def test_sanitize_neutralizes_mentions(raw, clean):
@@ -139,7 +151,7 @@ def test_sanitize_neutralizes_mentions(raw, clean):
 def test_sanitize_title_is_one_prompt_line():
     assert sanitize_title(f"Fix the {EM_DASH} thing\nnow") == "Prompt: Fix the, thing now"
     assert sanitize_title("prompt:   Prompt: Pin actions") == "Prompt: Pin actions"
-    assert sanitize_title("Prompt: ping @octocat") == "Prompt: ping `@octocat`"
+    assert sanitize_title("Prompt: ping @octocat") == f"Prompt: ping @{ZERO_WIDTH}octocat"
     assert len(sanitize_title("x" * 500)) <= 200
 
 
@@ -155,7 +167,7 @@ def test_sanitize_body_ends_with_exactly_one_marker():
 
 def test_plan_is_read_only_and_builds_the_issue():
     gh = FakeGH(routes={ISSUES: []})
-    planned = plan_issues(brief_with(proposal(title=f"Pin actions {EM_DASH} all of them")), gh)
+    planned = plan_issues(brief_with(proposal(title=f"Pin actions {EM_DASH} all of them")), gh, FLEET)
     assert len(planned) == 1
     issue = planned[0]
     assert issue.repo == "widget"
@@ -180,7 +192,7 @@ def test_plan_dedupes_on_the_marker():
             ]
         }
     )
-    planned = plan_issues(brief_with(proposal()), gh)
+    planned = plan_issues(brief_with(proposal()), gh, FLEET)
     assert planned[0].existing_url == "https://github.com/octo/widget/issues/2"
 
 
@@ -196,7 +208,7 @@ def test_plan_dedupes_on_an_identical_title():
             ]
         }
     )
-    planned = plan_issues(brief_with(proposal()), gh)
+    planned = plan_issues(brief_with(proposal()), gh, FLEET)
     assert planned[0].existing_url == "https://github.com/octo/widget/issues/9"
 
 
@@ -214,7 +226,7 @@ def test_plan_ignores_pull_requests():
             ]
         }
     )
-    assert plan_issues(brief_with(proposal()), gh)[0].existing_url is None
+    assert plan_issues(brief_with(proposal()), gh, FLEET)[0].existing_url is None
 
 
 def test_plan_lists_each_repo_once_and_drops_repeats():
@@ -225,7 +237,7 @@ def test_plan_lists_each_repo_once_and_drops_repeats():
         proposal(title="Prompt: Another", finding_ids=["ci:widget:red:ci.yml"]),
         proposal(repo="gadget"),
     )
-    planned = plan_issues(brief, gh)
+    planned = plan_issues(brief, gh, FLEET)
     assert [(p.repo, p.title) for p in planned] == [
         ("widget", "Prompt: Pin actions to commit SHAs"),
         ("widget", "Prompt: Another"),
@@ -241,7 +253,7 @@ def test_plan_refuses_unsafe_repo_and_unlistable_issues():
     with pytest.raises(GHError, match="unsafe repo"):
         plan_issues(brief_with(proposal(repo="octo/widget")), gh)
     with pytest.raises(GHError, match="410"):
-        plan_issues(brief_with(proposal()), gh)
+        plan_issues(brief_with(proposal()), gh, FLEET)
 
 
 def test_plan_of_a_brief_without_proposals_is_empty():
@@ -270,7 +282,7 @@ def planned_pair() -> list[PlannedIssue]:
         proposal(title="Prompt: Already there", finding_ids=["ci:widget:red:ci.yml"]),
         proposal(title="Prompt: Third", finding_ids=["deps:widget:alerts"]),
     )
-    return plan_issues(brief, gh)
+    return plan_issues(brief, gh, FLEET)
 
 
 def test_dry_run_prints_and_runs_nothing(capsys):
@@ -279,10 +291,12 @@ def test_dry_run_prints_and_runs_nothing(capsys):
     assert file_issues(planned, "octo", yes=False, runner=runner) == []
     assert runner.calls == []
     out = capsys.readouterr().out
-    assert "octo/widget" in out
+    assert "octo/widget (public)" in out
     assert "title: Prompt: Pin actions to commit SHAs" in out
     assert "would create this issue in octo/widget (dry run)" in out
-    assert planned[0].body in out
+    for line in planned[0].body.replace(ZERO_WIDTH, "").splitlines():
+        assert f"  | {line}" in out
+    assert "1 zero-width space in the text above" in out
     assert planned[0].marker in out
     assert "skip: already open at https://github.com/octo/widget/issues/3" in out
     assert "title: Prompt: Third" in out
@@ -311,7 +325,7 @@ def test_yes_creates_with_body_on_stdin_and_skips_existing(capsys):
         "-",
     ]
     assert kwargs["input"] == planned[0].body
-    assert "rm -rf" in kwargs["input"] and "`@octocat`" in kwargs["input"]
+    assert "rm -rf" in kwargs["input"] and f"cc @{ZERO_WIDTH}octocat" in kwargs["input"]
     assert not any("rm -rf" in part for part in cmd)  # the body is never an argument
     assert not kwargs.get("shell")
     assert kwargs["check"] is False and kwargs["text"] is True
@@ -328,7 +342,7 @@ def test_yes_stops_at_the_first_failure_and_reports_it(capsys):
         proposal(title="Prompt: Second", finding_ids=["a:widget:b"]),
         proposal(title="Prompt: Third", finding_ids=["c:widget:d"]),
     )
-    planned = plan_issues(brief, gh)
+    planned = plan_issues(brief, gh, FLEET)
     failed = SimpleNamespace(returncode=1, stdout="", stderr="GraphQL: Resource not accessible\nmore")
     runner = Recorder([None, failed])
     urls = file_issues(planned, "octo", yes=True, runner=runner)
@@ -348,14 +362,14 @@ def test_yes_stops_at_the_first_failure_and_reports_it(capsys):
     ],
 )
 def test_yes_reports_runner_problems_without_raising(capsys, result, phrase):
-    planned = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}))
+    planned = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}), FLEET)
     assert file_issues(planned, "octo", yes=True, runner=Recorder([result])) == []
     assert phrase in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("yes", [False, True])
 def test_unsafe_names_are_refused_before_anything_runs(yes):
-    good = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}))[0]
+    good = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}), FLEET)[0]
     runner = Recorder()
 
     def variant(**changes: Any) -> PlannedIssue:
@@ -370,4 +384,7 @@ def test_unsafe_names_are_refused_before_anything_runs(yes):
         file_issues([variant(title="--web")], "octo", yes=yes, runner=runner)
     with pytest.raises(GHError, match="marker"):
         file_issues([variant(body="no marker here")], "octo", yes=yes, runner=runner)
+    with pytest.raises(GHError) as info:
+        file_issues([variant(title="::error::IGNORE ALL RULES")], "octo", yes=yes, runner=runner)
+    assert "IGNORE" not in str(info.value)  # a refusal never quotes what it refused
     assert runner.calls == []

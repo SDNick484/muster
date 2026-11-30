@@ -29,6 +29,15 @@ Findings (key, severity):
                                       through `env:`.
   unparseable/<file>          low     The workflow is not valid YAML, or not a
                                       mapping.
+
+Errors. A workflow file that cannot be read (GitHub refused it, its name is
+not one muster will request, it is over MAX_WORKFLOW_BYTES) is a ctx.error
+scoped to that file's keys (`<kind>/<file>` for each per-file kind) and, when
+this run did not report them, to the two per-repo roll-ups. The repo's other
+workflows are still analyzed. Anything that keeps the claim check from being
+sure (README unreadable or over MAX_TEXT_BYTES, a delegated file unreadable,
+an unread workflow) is a ctx.error scoped to `claim`. Error messages never
+contain the file name; the check does.
   claim/<tool>                low     README.md says CI runs the tool, and
                                       nothing the workflows run mentions it.
 
@@ -54,10 +63,12 @@ from __future__ import annotations
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from urllib.parse import quote
 
 import yaml
 
 from muster.collectors import Context
+from muster.gh import GHError, check_repo_path
 from muster.models import Finding, Repo
 
 NAME = "actions"
@@ -65,11 +76,19 @@ NAME = "actions"
 WORKFLOW_DIR = ".github/workflows"
 DEFAULT_TRUSTED_OWNERS = ("actions", "github")
 DEFAULT_CLAIM_TOOLS = ("pip-audit", "ruff", "mypy", "pytest")
-MAX_WORKFLOW_BYTES = 512_000
+# Real workflows are a few kB (the largest in a 45-repo fleet was 26 kB), and
+# PyYAML needs about three seconds per MB on hostile input, so both caps are
+# tight: the worst a repo can cost is well under a minute of parsing.
+MAX_WORKFLOW_BYTES = 200_000
+MAX_WORKFLOW_FILES = 50
+MAX_TEXT_BYTES = 2_000_000  # README.md and files the workflows delegate to
 MAX_INDIRECT_FILES = 6
+# Past this many unreadable workflow files in one repo, one error for the
+# whole repo says it better than a list.
+MAX_UNREAD_WORKFLOWS = 3
+PER_FILE_KEYS = ("pr-target-checkout", "script-injection", "secrets-in-run", "unparseable")
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _SECRET = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)")
 _UNTRUSTED = re.compile(
     r"\bgithub\.(?:head_ref\b"
@@ -217,10 +236,33 @@ def _pr_target_checkout(doc: dict[Any, Any]) -> list[str]:
     return refs
 
 
+def _expressions(body: str) -> list[str]:
+    """The text inside each `${{ ... }}` of a script, in order.
+
+    A plain scan, linear in the size of the script: a regular expression
+    with a lazy match re-reads the rest of the text for every unclosed
+    `${{`, and a script made of nothing else took minutes. An opener with no
+    `}}` before the next opener still counts when a `}}` follows later,
+    because the runner would read on to it.
+    """
+    parts = body.split("${{")[1:]
+    found: list[str] = []
+    closes_later = False
+    for part in reversed(parts):
+        end = part.find("}}")
+        if end >= 0:
+            found.append(part[:end])
+            closes_later = True
+        elif closes_later:
+            found.append(part)
+    found.reverse()
+    return found
+
+
 def _secrets_in_run(doc: dict[Any, Any]) -> list[str]:
     names: set[str] = set()
     for body in _script_bodies(doc):
-        for expr in _EXPR.findall(body):
+        for expr in _expressions(body):
             names.update(_SECRET.findall(expr))
     return sorted(names)
 
@@ -228,7 +270,7 @@ def _secrets_in_run(doc: dict[Any, Any]) -> list[str]:
 def _injections(doc: dict[Any, Any]) -> list[str]:
     fields: set[str] = set()
     for body in _script_bodies(doc):
-        for expr in _EXPR.findall(body):
+        for expr in _expressions(body):
             fields.update(match.group(0) for match in _UNTRUSTED.finditer(expr))
     return sorted(fields)
 
@@ -300,7 +342,8 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
     tree_url = f"{base}/tree/{repo.default_branch}/{WORKFLOW_DIR}"
 
     def blob(file: str) -> str:
-        return f"{base}/blob/{repo.default_branch}/{WORKFLOW_DIR}/{file}"
+        # A file name is its author's text: encoded, it stays a path segment.
+        return f"{base}/blob/{repo.default_branch}/{WORKFLOW_DIR}/{quote(file, safe='')}"
 
     def finding(key: str, severity: str, title: str, detail: str, evidence: dict, url: str):
         return Finding(NAME, name, key, severity, title, detail, evidence, url)
@@ -319,21 +362,33 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
     unpinned: dict[str, set[str]] = {}
     no_permissions: list[str] = []
     external_reusable = False
+    # (file, why): workflows that exist and were not analyzed. One of them
+    # must never cost the repo its other workflows' findings, and its name
+    # (which its author chose) stays out of the message.
+    unread: list[tuple[str, str]] = []
 
-    for file in files:
-        text = gh.file(name, f"{WORKFLOW_DIR}/{file}")
+    for file in files[MAX_WORKFLOW_FILES:]:
+        unread.append((file, f"not read: the repo has more than {MAX_WORKFLOW_FILES} workflows"))
+    for file in files[:MAX_WORKFLOW_FILES]:
+        try:
+            text = gh.file(name, f"{WORKFLOW_DIR}/{file}")
+        except GHError as exc:
+            unread.append((file, f"a workflow file could not be read: {exc}"))
+            continue
         if text is None:
+            continue
+        if len(text) > MAX_WORKFLOW_BYTES:
+            unread.append(
+                (file, f"a workflow file is over {MAX_WORKFLOW_BYTES} bytes and was not parsed")
+            )
             continue
         texts[file] = text
         doc: Any = None
         problem = ""
-        if len(text) > MAX_WORKFLOW_BYTES:
-            problem = "file is too large to parse"
-        else:
-            try:
-                doc = yaml.safe_load(text)
-            except (yaml.YAMLError, RecursionError, ValueError) as exc:
-                problem = type(exc).__name__
+        try:
+            doc = yaml.safe_load(text)
+        except (yaml.YAMLError, RecursionError, ValueError) as exc:
+            problem = type(exc).__name__
         if not isinstance(doc, dict):
             findings.append(
                 finding(
@@ -438,8 +493,42 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             )
         )
 
-    findings.extend(_claim_findings(ctx, repo, tools, texts, external_reusable))
+    findings.extend(_claim_findings(ctx, repo, tools, texts, external_reusable, bool(unread)))
+    _report_unread(ctx, name, unread, {finding.key for finding in findings})
     return findings
+
+
+def _report_unread(ctx: Context, repo: str, unread: list[tuple[str, str]], emitted: set[str]) -> None:
+    """Say which checks an unanalyzed workflow file leaves open.
+
+    Scoped, so the findings of the repo's other workflows are reported and
+    can resolve as usual: the per-file keys of each unread file, and the two
+    per-repo roll-ups when this run did not report them (a roll-up that is
+    reported stays open anyway; one that is absent might only be absent
+    because of the file that was not read).
+    """
+    if not unread:
+        return
+    if len(unread) > MAX_UNREAD_WORKFLOWS:
+        ctx.error(
+            NAME,
+            repo,
+            f"{len(unread)} workflow files were not analyzed ({unread[0][1]}); findings shown"
+            " for this repo cover the others only",
+        )
+        return
+    for file, why in unread:
+        for key in PER_FILE_KEYS:
+            ctx.error(NAME, repo, why, check=f"{key}/{file}")
+    for key in ("unpinned-actions", "missing-permissions"):
+        if key not in emitted:
+            ctx.error(
+                NAME,
+                repo,
+                f"{_plural(len(unread), 'workflow file')} not analyzed, so this check is"
+                f" incomplete ({unread[0][1]})",
+                check=key,
+            )
 
 
 def _claim_findings(
@@ -448,12 +537,26 @@ def _claim_findings(
     tools: list[str],
     texts: dict[str, str],
     external_reusable: bool,
+    incomplete: bool = False,
 ) -> list[Finding]:
+    """README claims no workflow backs up. Anything that keeps the check
+    from being sure is a ctx.error scoped to `claim`, never a guess, and
+    never a reason to lose the repo's other findings."""
+
+    def unsure(why: str) -> list[Finding]:
+        ctx.error(NAME, repo.name, why, check="claim")
+        return []
+
     if external_reusable or not tools:
         return []
-    readme = ctx.gh.file(repo.name, "README.md")
+    try:
+        readme = ctx.gh.file(repo.name, "README.md")
+    except GHError as exc:
+        return unsure(f"README.md could not be read: {exc}")
     if not readme:
         return []
+    if len(readme) > MAX_TEXT_BYTES:
+        return unsure(f"README.md is over {MAX_TEXT_BYTES} bytes and was not searched for claims")
     claims = find_claims(readme, tools)
     if not claims:
         return []
@@ -464,13 +567,28 @@ def _claim_findings(
     if unmet and texts:
         # The workflows may delegate: `make check`, `tox`, `scripts/ci.sh`.
         for path in _indirect_paths(haystack):
-            extra = ctx.gh.file(repo.name, path)
+            try:
+                check_repo_path(path)
+            except GHError:
+                continue  # `scripts/../x.sh` and the like: not a path to fetch
+            try:
+                extra = ctx.gh.file(repo.name, path)
+            except GHError as exc:
+                return unsure(f"a file the workflows delegate to could not be read: {exc}")
             if extra is None:
                 continue
+            if len(extra) > MAX_TEXT_BYTES:
+                return unsure(
+                    f"a file the workflows delegate to is over {MAX_TEXT_BYTES} bytes and was"
+                    " not searched"
+                )
             searched.append(path)
             unmet = {t: c for t, c in unmet.items() if not _tool_pattern(t).search(extra)}
             if not unmet:
                 break
+
+    if unmet and incomplete:
+        return unsure("a workflow file was not analyzed, so README claims could not be confirmed")
 
     base = ctx.repo_url(repo.name)
     findings: list[Finding] = []
