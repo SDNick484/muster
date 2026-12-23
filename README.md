@@ -80,7 +80,7 @@ GitHub allows a token 5000 an hour for everything it does. `muster` is built
 to stay out of the way:
 
 - `github_calls_per_hour` (default 400) spaces a full run's requests evenly,
-  so it trickles along for a couple of hours instead of arriving in one burst.
+  so it trickles along for an hour or so instead of arriving in one burst.
 - `github_reserve` (default 1500) is what it always leaves for other work.
   When fewer requests remain in the hour, it pauses until the allowance
   resets and then carries on.
@@ -156,19 +156,22 @@ whoever wrote them is trying to steer the agent.
 
 ## Run it nightly
 
-`examples/nightly.yml` is a starting point. It is not a workflow of this repo
-on purpose: the job summary and artifact name every repo you own. Copy it to
-`.github/workflows/nightly.yml` in a private repo beside your `muster.yaml`,
-set the `MUSTER_SOURCE` variable to a pinned install source, add a read-only
-fine-grained token and an API key as secrets, and the brief shows up as the
-job summary and an artifact each morning. The comments at the top of the file
-list the token permissions and what each one is for, and show how to pin
-muster's dependencies with a hashed constraints file, which the example does
-not do for you. The tokens are given only to the step that runs muster, not
-to the one that installs it. The first run needs the `bootstrap` input ticked: after that the job
-fails, instead of quietly starting over, if the history is not restored from
-the cache. It also fails on exit code 3, after publishing the brief. Or run
-`muster run` from cron on any machine with `gh` and a Claude Code login.
+`examples/nightly.yml` is a GitHub Actions workflow to copy into a private
+repo beside your `muster.yaml`. It is not a workflow of this repo on purpose:
+the job summary and artifact name every repo you own.
+[examples/README.md](examples/README.md) is the runbook: the repo, the lock
+file, a read-only token, the API key, the first run, what each failure looks
+like, and how to recover.
+
+With no pacing, a run over 56 repos made about 350 GitHub requests in half a
+minute, so the job should cost a few Actions minutes a night plus the agent,
+which was $0.35 on its first full run. Spacing requests out makes the job sleep
+through Actions minutes that a private repo pays for, so the example turns it off.
+
+The job fails, instead of quietly starting over, if the history is not
+restored from the cache, and it fails on exit code 3 after publishing the
+brief. Or run `muster run` from cron on any machine with `gh` and a Claude
+Code login.
 
 ## Design
 

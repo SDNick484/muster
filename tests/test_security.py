@@ -1174,7 +1174,7 @@ def test_the_example_gives_the_tokens_to_the_roll_call_step_only():
         "Roll call": {"GH_TOKEN", "ANTHROPIC_API_KEY"},
         "Install": {"MUSTER_SOURCE_TOKEN"},  # read access to muster's own source, nothing else
     }
-    assert "--require-hashes" in text  # recommended in the header, not enforced
+    assert "pip install --require-hashes --no-deps -r requirements.txt" in text
 
 
 def test_a_workflow_file_name_cannot_redirect_its_finding_url():

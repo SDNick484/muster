@@ -17,12 +17,37 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check
       - run: pytest -q
+
+  # The lock file the nightly example installs from. uv keeps the versions
+  # already in the file, so this fails when pyproject.toml has moved on, not
+  # when PyPI has.
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install uv==0.13.15
+      - run: sh scripts/lock.sh
+      - run: git diff --exit-code examples/requirements.txt
+      - name: The lock installs, and muster builds and starts from it
+        run: |
+          python -m venv /tmp/nightly
+          /tmp/nightly/bin/pip install --require-hashes --no-deps -r examples/requirements.txt
+          /tmp/nightly/bin/pip install --no-deps --no-build-isolation .
+          /tmp/nightly/bin/pip check
+          /tmp/nightly/bin/muster --help
+          /tmp/nightly/bin/python -c "import claude_agent_sdk"

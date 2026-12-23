@@ -554,9 +554,13 @@ state in the Actions cache, and the brief as an artifact and job summary.
 `examples/nightly.yml` is that workflow, kept outside `.github/workflows` so
 it never runs in muster's own repo. The two tokens are in the environment of
 the one step that runs muster, not of the step that installs it. The install
-source is a repository variable pinned to a ref; muster's dependencies are
-not pinned by the example, and its header shows the hashed constraints file
-and `pip install --require-hashes` form that would pin them. The job refuses to
+source is a repository variable pinned to a ref. Dependencies, and the build
+backend, come from `examples/requirements.txt`, which `scripts/lock.sh`
+generates and CI checks, installed with `pip install --require-hashes`. The
+file has that name so that muster's own `vulns` collector reads it in the
+private repo. Requests are not spaced there (`MUSTER_PACE`, 0 by default),
+because a sleeping job uses Actions minutes; the reserve still applies.
+The job refuses to
 run without a restored `state.db` unless asked to bootstrap, because a cache
 miss would otherwise become a new, empty history. It publishes the brief and
 then fails on exit code 3. Check runs cannot be granted to a fine-grained PAT;
