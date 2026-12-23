@@ -185,6 +185,9 @@ class Diff:
     # closed because their repo is no longer in the fleet (aged out, renamed,
     # archived, excluded). Not fixes, so never in `resolved`.
     departed: list[Finding] = field(default_factory=list)
+    # What the accept rules hold back (muster.accept.Accepted). Never stored:
+    # State knows nothing of the rules, and muster.accept.apply fills this in.
+    accepted: list[Any] = field(default_factory=list)
 
 
 @dataclass

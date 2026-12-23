@@ -40,6 +40,9 @@ class Config:
     # Collector thresholds. Collectors read these with .get() and a default,
     # so a new threshold never needs a schema change here.
     thresholds: dict[str, Any] = field(default_factory=dict)
+    # Findings to leave out of the brief: raw entries here, checked at load.
+    # See muster.accept for the format, and accept_rules() for the result.
+    accept: list[Any] = field(default_factory=list)
     # Triage agent.
     model: str = "claude-sonnet-5-5"
     max_turns: int = 40
@@ -53,6 +56,14 @@ class Config:
 
     def threshold(self, name: str, default: Any) -> Any:
         return self.thresholds.get(name, default)
+
+    def accept_rules(self) -> list[Any]:
+        from muster.accept import RuleError, parse_rules
+
+        try:
+            return parse_rules(self.accept, ALL_COLLECTORS)
+        except RuleError as exc:
+            raise ConfigError(str(exc)) from exc
 
 
 def load_config(path: str | os.PathLike[str] | None = None) -> Config:
@@ -86,4 +97,5 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         raise ConfigError(f"unknown collectors: {', '.join(bad)}")
     if cfg.agent_min_severity not in SEVERITIES:
         raise ConfigError(f"agent_min_severity must be one of {', '.join(SEVERITIES)}")
+    cfg.accept_rules()  # a bad rule stops the run here, not after an hour of collecting
     return cfg
