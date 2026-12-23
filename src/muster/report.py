@@ -610,9 +610,11 @@ def _spend_lines(brief: Brief, spend: SpendSummary) -> tuple[list[str], str | No
     lines: list[str] = []
     deterministic = brief.mode == "deterministic"
     unknown = bool(getattr(brief, "cost_unknown", False))
+    if brief.mode == "carried":
+        lines.append("This run: the agent was not needed and cost nothing.")
     # Cost first: a failed agent attempt is paid for even though the brief
     # that came out of the run is the deterministic one.
-    if brief.cost_usd or unknown or not deterministic:
+    elif brief.cost_usd or unknown or not deterministic:
         if brief.cost_usd is not None and not unknown:
             parts = [_money(brief.cost_usd)]
         elif unknown:
@@ -743,6 +745,8 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
     tail = f"{_open_line(view)} Generated {view.stamp}."
     if view.deterministic:
         tail += " Deterministic brief, no model used."
+    if brief.mode == "carried":
+        tail += " Quiet night: the analysis is from the last agent brief."
     if view.grouped:
         tail += f" {_GROUP_NOTE}"
     out += [tail, ""]
@@ -1156,6 +1160,8 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
     ]
     if view.deterministic:
         eyebrow.append("deterministic brief, no model used")
+    if brief.mode == "carried":
+        eyebrow.append("quiet night, analysis from the last agent brief")
     out.append(f'<p class="eyebrow">{SEP.join(eyebrow)}</p>')
     out.append(f"<h1>{e(view.headline)}</h1>")
     if view.summary:

@@ -376,6 +376,18 @@ has no cost to report: token counts are accumulated from assistant messages
 as they stream, the brief is marked `cost_unknown`, and the ledger gets a
 zero-cost row of kind `triage-unpriced` so the gap is visible.
 
+Before a full run starts the agent, `muster.gate.decide` says whether it is
+worth it. It compares tonight with what was open at the last agent brief (one
+row in the `agent_brief` table), by unit: a unit that brief did not cover, one
+that is worse, or one that closed and came back is news. No news and a brief
+younger than `agent_refresh_days` means `gate.carry`: a brief of mode
+`carried`, with the old items and drafted issues that still have an open
+finding, unedited and dated. The comparison is with the last agent brief, not
+last night, so news the agent failed on is still news tomorrow. An agent run
+that could pass `monthly_budget_usd` is not started; an earlier attempt of
+unknown cost counts as `run_budget_usd`. Partial runs skip the news test, not
+the budget.
+
 The agent (Claude Agent SDK, `claude-agent-sdk`):
 
 - Model `config.model`, `max_turns=config.max_turns`,
@@ -510,7 +522,7 @@ so it cannot name a person of an attacker's choosing.
 
 ```
 muster collect [--only ci,vulns] [--repo NAME ...]     write state_dir/collect/facts.json
-muster run [--no-agent] [--only ...] [--repo ...]      collect + record + triage + report
+muster run [--no-agent | --agent] [--only ...] [--repo ...]      collect + record + triage + report
 muster report                                          re-render the last full run
 muster file                                            plan the proposed issues, print them and a digest
 muster file --yes --plan DIGEST                        create exactly the plan with that digest

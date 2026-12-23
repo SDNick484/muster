@@ -47,6 +47,7 @@ read the repos. The `agent` extra pulls in the Claude Agent SDK; without it
 ```sh
 muster run                 # collect, record, triage, write the brief
 muster run --no-agent      # same, no model
+muster run --agent         # same, with the agent even if nothing is new
 muster run --only vulns --repo widget    # a partial look; see below
 muster collect             # facts only, to state/collect/facts.json
 muster report              # re-render the last full run
@@ -111,10 +112,21 @@ behind a finding before explaining it, say what can wait, and draft
 self-contained `Prompt: ...` issues for the things worth a coding agent's time.
 
 It authenticates with `ANTHROPIC_API_KEY` if one is set, otherwise with a
-logged-in Claude Code CLI. Each run is capped by `run_budget_usd`, and every
-run's cost goes into a ledger so the brief shows month to date against
-`monthly_budget_usd`. On a fleet of 45 repos a run costs about a quarter of a
-dollar on Sonnet. If the agent fails for any reason, you still get the
+logged-in Claude Code CLI. The first full run, over 45 repos, cost $0.35 on
+Sonnet. Three things keep the bill down:
+
+- A full run uses the agent only when there is news: something at or above
+  `agent_min_severity` (default medium) that is new, back, or worse since its
+  last brief. On other nights that brief is carried forward, dated, without
+  the items whose findings have closed, and the night costs nothing. More
+  advisories against a package it already covered are not news.
+- It runs anyway once its last brief is `agent_refresh_days` old (default 7).
+  `muster run --agent` runs it now.
+- Each run is capped by `run_budget_usd`, and none starts that could take the
+  month past `monthly_budget_usd`. Every run's cost goes into a ledger, and
+  the brief shows the month to date.
+
+If the agent fails for any reason, you still get the
 deterministic brief, with a note saying why.
 
 ## Trust

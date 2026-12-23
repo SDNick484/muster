@@ -151,7 +151,7 @@ class ProposedIssue:
 
 @dataclass
 class Brief:
-    mode: str  # "agent" or "deterministic"
+    mode: str  # "agent", "deterministic", or "carried" (see muster.gate)
     headline: str  # one sentence
     summary: str  # a short paragraph
     items: list[BriefItem]  # most important first; groups related findings across repos

@@ -206,6 +206,46 @@ def _triage(facts: Facts, diff, config: Config, *, use_agent: bool):
         return brief
 
 
+def _brief(facts: Facts, diff, config: Config, args: argparse.Namespace, history, spent: float):
+    """The agent's brief, its last one carried forward, or the deterministic
+    one. `history` is the State holding the last agent brief, None for a
+    partial run, which asked for a look and gets one if the budget allows."""
+    from muster import gate
+
+    if args.no_agent:
+        return _triage(facts, diff, config, use_agent=False)
+    last = None
+    try:
+        stored = history.agent_brief() if history is not None else None
+        last = gate.AgentBrief(*stored) if stored else None
+        decision = gate.decide(facts, diff, config, last, spent, force=args.agent)
+    except Exception as exc:  # noqa: BLE001 - an unreadable record is replaced by the next one
+        _err(f"muster: could not read the last agent brief ({type(exc).__name__}: {exc})")
+        decision = gate.decide(facts, diff, config, None, spent)
+    if decision.what == gate.CARRY:
+        try:
+            brief = gate.carry(facts, diff, last, config)
+        except Exception as exc:  # noqa: BLE001 - free fallback: never pay for this every night
+            decision = gate.Decision(
+                gate.SKIP,
+                f"nothing is new, and its last brief could not be used ({type(exc).__name__})",
+            )
+        else:
+            if decision.reason != "nothing new":
+                brief.notes.insert(1, f"Its brief was due a refresh, but {decision.reason}.")
+            return brief
+    if decision.what == gate.SKIP:
+        brief = _triage(facts, diff, config, use_agent=False)
+        brief.notes.insert(1, f"The agent did not run: {decision.reason}.")
+        return brief
+    _out(f"running the agent: {decision.reason}")
+    brief = _triage(facts, diff, config, use_agent=True)
+    if history is not None and brief.mode == "agent":
+        kept = gate.remember(facts, diff, brief)
+        history.save_agent_brief(kept.at, kept.covered, kept.brief)
+    return brief
+
+
 def _selection_note(args: argparse.Namespace) -> str:
     chosen = []
     if getattr(args, "only", None):
@@ -242,12 +282,17 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
         # tonight is still new then.
         diff = state.record_run(facts, briefed=False)
         _write(out_dir / "facts.json", json.dumps(facts.to_dict(), indent=1))
-        brief = _triage(facts, diff, config, use_agent=not args.no_agent)
+        if partial and main_db.exists():
+            ledger = State(main_db)  # one spend ledger, whatever the run
+        spent = ledger.committed_usd(
+            datetime.fromisoformat(facts.generated_at), config.run_budget_usd
+        )
+        brief = _brief(facts, diff, config, args, None if partial else state, spent)
         brief.generated_at = facts.generated_at
         if partial:
             brief.notes.append(_selection_note(args))
-            if brief.cost_usd or brief.cost_unknown or main_db.exists():
-                ledger = State(main_db)  # one spend ledger, whatever the run
+            if (brief.cost_usd or brief.cost_unknown) and ledger is state:
+                ledger = State(main_db)
         if brief.cost_usd or brief.cost_unknown:
             # An attempt whose cost never arrived still gets a row, at zero
             # and marked, so the gap in the ledger can be seen.
@@ -473,7 +518,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("run", help="collect, record, triage, and write the brief")
     selection(p)
-    p.add_argument("--no-agent", action="store_true", help="deterministic brief, no model")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--no-agent", action="store_true", help="deterministic brief, no model")
+    which.add_argument(
+        "--agent",
+        action="store_true",
+        help="run the agent even when nothing is new (the monthly budget still applies)",
+    )
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("report", help="re-render the last full run")

@@ -31,7 +31,13 @@ thresholds: {}
 model: claude-sonnet-5-5
 max_turns: 40
 run_budget_usd: 1.50
+# The agent does not start when a run could take the month past this. 0 = no cap.
 monthly_budget_usd: 100.0
+# A full run uses the agent only when something at or above this severity is
+# new, back, or worse since its last brief, or when that brief is this many days old
+# (0 = never for that reason). `muster run --agent` runs it regardless.
+agent_min_severity: medium
+agent_refresh_days: 7
 
 # Facts, briefs, and state.db land here. Names real repos; keep it untracked.
 state_dir: state
