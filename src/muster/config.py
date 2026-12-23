@@ -12,6 +12,8 @@ from typing import Any
 
 import yaml
 
+from muster.models import SEVERITIES
+
 ALL_COLLECTORS = ("ci", "backlog", "deps", "vulns", "actions", "settings")
 
 
@@ -42,7 +44,10 @@ class Config:
     model: str = "claude-sonnet-5-5"
     max_turns: int = 40
     run_budget_usd: float = 1.50
-    monthly_budget_usd: float = 100.0
+    monthly_budget_usd: float = 100.0  # no agent run that could pass it; 0 = no cap
+    # When a full run is worth the agent (see muster.gate).
+    agent_min_severity: str = "medium"  # news below this does not wake it
+    agent_refresh_days: int = 7  # run anyway when its last brief is this old; 0 = never
     # Where state.db, facts, and briefs go.
     state_dir: Path = Path("state")
 
@@ -79,4 +84,6 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     bad = [c for c in cfg.collectors if c not in ALL_COLLECTORS]
     if bad:
         raise ConfigError(f"unknown collectors: {', '.join(bad)}")
+    if cfg.agent_min_severity not in SEVERITIES:
+        raise ConfigError(f"agent_min_severity must be one of {', '.join(SEVERITIES)}")
     return cfg

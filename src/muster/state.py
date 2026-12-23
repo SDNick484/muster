@@ -4,7 +4,7 @@ Standard library only. The database lives at `state_dir/state.db`, in WAL
 mode, and carries a schema version in `PRAGMA user_version` so later versions
 can migrate it in place.
 
-Tables (schema version 2):
+Tables (schema version 3):
 
     runs          one row per recorded Facts, unique on generated_at, with a
                   digest of those Facts and whether a brief was delivered
@@ -16,6 +16,8 @@ Tables (schema version 2):
                   and first-seen time as of that run, so a Diff can be rebuilt
                   without Facts
     spend         the model spend ledger, timestamps normalized to UTC
+    agent_brief   at most one row: the last brief the agent wrote and what was
+                  open when it did (see muster.gate)
 
 Runs must be recorded in time order: a run earlier than the latest stored one
 is refused. Recording the same Facts twice returns the stored Diff and changes
@@ -43,7 +45,7 @@ from typing import Any
 
 from muster.models import CollectorError, Facts, Finding, severity_rank
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # How many runs keep their per-finding diff rows. Older runs keep their
 # summary row in `runs`; the findings table is never pruned.
@@ -147,9 +149,19 @@ DROP TABLE run_findings;
 ALTER TABLE run_findings_v2 RENAME TO run_findings;
 """
 
+# Version 3: the last agent brief, to carry forward on a quiet night.
+_SCHEMA_V3 = """
+CREATE TABLE agent_brief (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    at      TEXT NOT NULL,
+    covered TEXT NOT NULL,
+    brief   TEXT NOT NULL
+);
+"""
+
 # One entry per schema version, applied in order starting after the version
 # the file already has.
-_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1, _SCHEMA_V2)
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3)
 
 _DIFF_GROUPS = ("new", "persisting", "resolved", "unread", "departed")
 
@@ -598,6 +610,21 @@ class State:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    # -- the last agent brief -----------------------------------------------
+
+    def save_agent_brief(self, at: str, covered: dict[str, str], brief: dict[str, Any]) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO agent_brief (id, at, covered, brief) VALUES (1, ?, ?, ?)",
+            (at, json.dumps(covered), json.dumps(brief)),
+        )
+
+    def agent_brief(self) -> tuple[str, dict[str, str], dict[str, Any]] | None:
+        """(at, covered, brief) as last saved, or None."""
+        row = self._db.execute("SELECT at, covered, brief FROM agent_brief").fetchone()
+        if row is None:
+            return None
+        return row["at"], json.loads(row["covered"]), json.loads(row["brief"])
+
     # -- spend --------------------------------------------------------------
 
     def record_spend(
@@ -643,6 +670,15 @@ class State:
             last_run_usd=float(last["cost_usd"]) if last is not None else None,
             projected_month_usd=project_month(float(total), now),
         )
+
+    def committed_usd(self, now: datetime, unpriced_usd: float) -> float:
+        """This month's spend for checking a cap: a run that never reported
+        its cost counts as `unpriced_usd`, the most it could have been."""
+        return self._db.execute(
+            "SELECT COALESCE(SUM(CASE WHEN kind LIKE '%-unpriced' THEN MAX(cost_usd, ?)"
+            " ELSE cost_usd END), 0.0) FROM spend WHERE substr(at, 1, 7) = ?",
+            (float(unpriced_usd), _as_utc(now).strftime("%Y-%m")),
+        ).fetchone()[0]
 
     def spend_rows(self, limit: int = 60) -> list[dict]:
         rows = self._db.execute(
