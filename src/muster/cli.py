@@ -259,6 +259,7 @@ def _selection_note(args: argparse.Namespace) -> str:
 
 
 def cmd_run(config: Config, args: argparse.Namespace) -> int:
+    from muster.accept import apply
     from muster.state import State
 
     partial = _apply_selection(config, args)
@@ -282,6 +283,9 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
         # tonight is still new then.
         diff = state.record_run(facts, briefed=False)
         _write(out_dir / "facts.json", json.dumps(facts.to_dict(), indent=1))
+        # Everything is recorded; from here on, only what is not accepted.
+        everything = facts
+        facts, diff, rule_notes = apply(facts, diff, config.accept_rules())
         if partial and main_db.exists():
             ledger = State(main_db)  # one spend ledger, whatever the run
         spent = ledger.committed_usd(
@@ -289,10 +293,13 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
         )
         brief = _brief(facts, diff, config, args, None if partial else state, spent)
         brief.generated_at = facts.generated_at
+        # A partial look says nothing about whether a rule is still needed.
         if partial:
             brief.notes.append(_selection_note(args))
             if (brief.cost_usd or brief.cost_unknown) and ledger is state:
                 ledger = State(main_db)
+        else:
+            brief.notes += rule_notes
         if brief.cost_usd or brief.cost_unknown:
             # An attempt whose cost never arrived still gets a row, at zero
             # and marked, so the gap in the ledger can be seen.
@@ -331,6 +338,8 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
     line += f", {unread} unread (known findings that could not be re-checked)"
     if departed:
         line += f", {departed} closed because their repo left the fleet"
+    if diff.accepted:
+        line += f", {sum(row.count for row in diff.accepted)} accepted and not shown"
     _out(line)
     _out(f"brief ({brief.mode}): {brief.headline}")
     for note in brief.notes:
@@ -338,7 +347,7 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
     if not rendered:
         return EXIT_FAILED
     _out(f"wrote {out_dir / 'latest.md'} and latest.html")
-    reason = blind_reason(facts)
+    reason = blind_reason(everything)
     if reason:
         _err(f"muster: the brief is incomplete: {reason}")
         return EXIT_BLIND
@@ -346,6 +355,7 @@ def cmd_run(config: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_report(config: Config, args: argparse.Namespace) -> int:
+    from muster.accept import apply
     from muster.state import State
     from muster.triage import Brief, deterministic_brief
 
@@ -368,7 +378,8 @@ def cmd_report(config: Config, args: argparse.Namespace) -> int:
                 f" run is {latest['generated_at']}. Rendering one against the other would mix"
                 " two runs, so nothing was rendered. Run `muster run` to produce a fresh brief.")
             return EXIT_FAILED
-        diff = state.last_diff()
+        # With the rules as they are now, so a new one can be tried out.
+        facts, diff, _ = apply(facts, state.last_diff(), config.accept_rules())
         brief = None
         try:
             stored = Brief.from_dict(json.loads(brief_path.read_text()))
@@ -386,6 +397,10 @@ def cmd_report(config: Config, args: argparse.Namespace) -> int:
                 " brief was rebuilt from the recorded run.",
             )
             _write(brief_path, json.dumps(brief.to_dict(), indent=1))
+        shown = {finding.id for finding in [*facts.findings, *diff.unread]}
+        brief.items = [
+            item for item in brief.items if not item.finding_ids or shown & {*item.finding_ids}
+        ]
         spend = _spend_summary(config, facts, state)
         _render(config.state_dir, facts, diff, brief, spend, dated=True)
         state.mark_briefed(facts.generated_at)
@@ -471,6 +486,26 @@ def cmd_file(config: Config, args: argparse.Namespace) -> int:
     return EXIT_FAILED if blocked else EXIT_OK
 
 
+def cmd_list(config: Config, args: argparse.Namespace) -> int:
+    from muster.accept import Rule, covering
+
+    try:
+        facts = Facts.from_dict(json.loads((config.state_dir / "facts.json").read_text()))
+    except FileNotFoundError:
+        _err("nothing to list yet: run `muster run` first")
+        return EXIT_FAILED
+    today = datetime.fromisoformat(facts.generated_at).date()
+    rules = [rule for rule in config.accept_rules() if not rule.expired(today)]
+    wanted = Rule(args.match or "*", "")
+    for finding in facts.findings:
+        if not wanted.matches(finding):
+            continue
+        held = covering(finding, rules)
+        line = f"{finding.severity:<8} {finding.id}  {finding.title}"
+        _out(line + ("  [accepted]" if held else ""), keep_spacing=True)
+    return EXIT_OK
+
+
 def cmd_spend(config: Config, args: argparse.Namespace) -> int:
     from muster.state import State
 
@@ -545,6 +580,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="file issues on public repos even when their text names a private repo",
     )
     p.set_defaults(func=cmd_file)
+
+    p = sub.add_parser("list", help="finding ids of the last full run, for accept rules")
+    p.add_argument("match", nargs="?", help="only ids matching this, as in an accept rule")
+    p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("spend", help="show the spend ledger")
     p.set_defaults(func=cmd_spend)

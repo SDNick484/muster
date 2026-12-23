@@ -322,6 +322,22 @@ again (with its true first-seen time), what it called new and is already gone
 is not mentioned, what it resolved or departed is listed again unless it came
 back, and a lost baseline stays a baseline.
 
+## Accept rules (`src/muster/accept.py`)
+
+`accept.apply(facts, diff, rules)` runs after `record_run` and before triage.
+It returns copies of both without the findings an active rule covers, and
+puts one `Accepted` per rule in `Diff.accepted` for the report. State never
+sees a rule: accepted findings are recorded, aged, and resolved like any
+other, so adding or removing a rule rewrites no history. The rules live in
+the config, not the database, because the nightly job's config is versioned
+and its database is a cache.
+
+Safeguards: a rule names its collector, needs a reason, and covers nothing
+above its `up_to` (default high). The brief lists every rule that holds
+something back, and has a note for a snooze that ended and for a rule that
+matched nothing. Resolved and departed findings are never held back. Exit code 3 is
+decided on the unfiltered facts.
+
 ## Triage (`src/muster/triage.py`)
 
 ```python
@@ -522,6 +538,7 @@ so it cannot name a person of an attacker's choosing.
 
 ```
 muster collect [--only ci,vulns] [--repo NAME ...]     write state_dir/collect/facts.json
+muster list [MATCH]                                    ids of the last run's findings
 muster run [--no-agent | --agent] [--only ...] [--repo ...]      collect + record + triage + report
 muster report                                          re-render the last full run
 muster file                                            plan the proposed issues, print them and a digest

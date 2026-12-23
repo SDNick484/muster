@@ -50,6 +50,7 @@ from muster.models import (
 from muster.text import ZWSP, link_host_allowed, neutralize_at, one_line
 
 if TYPE_CHECKING:
+    from muster.accept import Accepted
     from muster.state import Diff, SpendSummary
     from muster.triage import Brief
 
@@ -411,6 +412,8 @@ class _View:
     n_persisting: int
     departed: list[tuple[str, int, str]]  # repo, units closed, worst severity
     n_departed: int
+    accepted: list[tuple[str, str]]  # what a rule matches, and the rest of its line
+    n_accepted: int
     grouped: bool  # some row stands for several findings of one package
     unchecked: _Unchecked
     collectors: list[str]
@@ -549,6 +552,8 @@ def _view(facts: Facts, diff: Diff, brief: Brief) -> _View:
         n_persisting=_count(diff.persisting),
         departed=departed,
         n_departed=sum(count for _, count, _ in departed),
+        accepted=[_accepted_line(row) for row in diff.accepted],
+        n_accepted=sum(row.count for row in diff.accepted),
         grouped=any(len(unit) > 1 for group in shown for unit in units(group)),
         unchecked=unchecked,
         collectors=collectors,
@@ -571,6 +576,8 @@ def _strip(view: _View) -> list[tuple[str, int, str]]:
         ]
     if view.n_departed:
         tiles.append(("left the fleet", view.n_departed, "departed"))
+    if view.n_accepted:
+        tiles.append(("accepted", view.n_accepted, "accepted"))
     tiles.append(("could not check", view.unchecked.total, "unchecked"))
     return tiles
 
@@ -580,6 +587,19 @@ _DEPARTED_NOTE = (
     "Closed without being fixed: these repos are no longer checked (archived, renamed,"
     " excluded, or untouched for longer than the cutoff)."
 )
+
+
+_ACCEPTED_NOTE = (
+    "Open, and left out of everything above by an accept rule in the config. Nothing here was fixed."
+)
+
+
+def _accepted_line(row: Accepted) -> tuple[str, str]:
+    """An accept rule's line as (its match, the text after it)."""
+    text = f"{_plural(row.count, 'finding')} in {_plural(row.repos, 'repo')}, worst {row.worst}"
+    if row.rule.until:
+        text += f", until {row.rule.until}"
+    return _clean(row.rule.match), f"{text}. {_clean(row.rule.reason)}"
 
 
 def _departed_line(repo: str, count: int, worst: str) -> tuple[str, str, str]:
@@ -806,6 +826,10 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
             out += [f"**Unread findings ({unchecked.unread_count})**", "", _UNREAD_NOTE, ""]
             _md_rows(unchecked.unread, out)
 
+    if view.accepted:
+        out += [f"## Accepted ({view.n_accepted})", "", _ACCEPTED_NOTE, ""]
+        out += [f"- **{md(match)}**: {md(text)}" for match, text in view.accepted] + [""]
+
     if view.fleet or view.clean:
         out += [f"## Fleet ({_plural(view.repo_count, 'repo')})", ""]
         if view.fleet:
@@ -872,9 +896,12 @@ def _cell(row: _FleetRow, collector: str, fleet_wide: list[str]) -> str:
 def _clean_line(view: _View, escape) -> str:
     names = ", ".join(escape(name) for name in view.clean)
     count = _plural(len(view.clean), "repo")
+    nothing = "nothing open that is not accepted" if view.n_accepted else "nothing found"
     if view.unchecked.fleet_wide:
         skipped = ", ".join(escape(name) for name in view.unchecked.fleet_wide)
-        return f"{count} with nothing found, but not checked by {skipped}: {names}"
+        return f"{count} with {nothing}, but not checked by {skipped}: {names}"
+    if view.n_accepted:
+        return f"{count} with {nothing}: {names}"
     return f"{count} clean: {names}"
 
 
@@ -1132,6 +1159,7 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
         "new": bool(view.new),
         "resolved": bool(view.resolved),
         "departed": bool(view.departed),
+        "accepted": bool(view.accepted),
         "open": bool(view.persisting),
         "unchecked": bool(unchecked.total),
     }
@@ -1262,6 +1290,14 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
             )
             _html_rows(unchecked.unread, out, fold_info=False)
         out.append("</section>")
+
+    if view.accepted:
+        out.append(
+            f'<section id="accepted"><h2>Accepted <span class="n">{view.n_accepted}</span></h2>'
+            f'<p class="note">{_ACCEPTED_NOTE}</p><ul class="plain">'
+        )
+        out += [f"<li><b>{e(match)}</b>: {e(text)}</li>" for match, text in view.accepted]
+        out.append("</ul></section>")
 
     if view.fleet or view.clean:
         out.append(

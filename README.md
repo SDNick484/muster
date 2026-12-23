@@ -53,6 +53,7 @@ muster collect             # facts only, to state/collect/facts.json
 muster report              # re-render the last full run
 muster file                # show the issues the agent drafted, and a digest of that plan
 muster file --yes --plan DIGEST    # create exactly what that dry run showed
+muster list 'vulns:*'      # finding ids of the last full run, for accept rules
 muster spend               # what the agent has cost this month
 ```
 
@@ -73,6 +74,30 @@ the fleet (archived, renamed, excluded, or idle past `pushed_within_days`) is
 closed and listed under "Left the fleet", not under "Resolved". Several
 advisories against one package in one repo are one line and count once, at
 the worst severity, with the advisories listed underneath.
+
+### Accepting and snoozing
+
+Some findings are decisions, not problems. List them in `muster.yaml`:
+
+```yaml
+accept:
+  - match: "settings:*:no-branch-protection"
+    reason: Solo repos, I push to main
+  - match: "vulns:widget:npm/vite/*"
+    reason: Development only, waiting for the next major
+    until: 2027-03-01     # back in the brief on this day
+    up_to: medium         # default high; anything worse still shows
+```
+
+`muster list` prints the id of every finding from the last run, and `muster
+list 'settings:*'` shows what a pattern would match. `muster report` then
+renders the last brief again with the new rules, without collecting anything.
+
+Accepted findings leave the lists, the counts, and what the agent reads, and
+the brief ends with one line per rule saying how many it holds back and why.
+They are still recorded, so their age is right if they return. The brief also
+says when a snooze has ended and when a rule no longer matches anything. A
+critical finding always shows unless its rule says `up_to: critical`.
 
 ### Sharing the GitHub allowance
 

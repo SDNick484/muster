@@ -26,6 +26,17 @@ github_reserve: 1500
 # names it reads and their defaults.
 thresholds: {}
 
+# Findings to live with, for good or until a date. `muster list` prints the
+# ids; * is a wildcard. Each stays recorded, and the brief says how many are
+# held back. Criticals always show unless a rule says up_to: critical.
+accept: []
+#  - match: "settings:*:no-branch-protection"
+#    reason: Solo repos, I push to main
+#  - match: "vulns:widget:npm/vite/*"
+#    reason: Development only, waiting for the next major
+#    until: 2027-03-01
+#    up_to: medium
+
 # Triage agent. Needs the `agent` extra and either ANTHROPIC_API_KEY or a
 # logged-in Claude Code CLI. `muster run --no-agent` skips it entirely.
 model: claude-sonnet-5-5
