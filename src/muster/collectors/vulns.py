@@ -580,6 +580,12 @@ _LOCK_PARSERS = {
 }
 
 
+def pins_in(path: str, text: str) -> list[Pin]:
+    """What one lock file or requirements file pins. ValueError if malformed."""
+    parser = _LOCK_PARSERS.get(path.rsplit("/", 1)[-1])
+    return parser(text) if parser else parse_requirements(text).pins
+
+
 def scan_repo(ctx: Context, repo: Repo) -> RepoScan:
     """Read one repo's lockfiles. Problems go to ctx.error; never raises GHError."""
     scan = RepoScan(repo)
@@ -964,7 +970,7 @@ def group_aliases(
     return sorted(result)
 
 
-def _version_tuple(version: str) -> tuple[int, ...] | None:
+def version_tuple(version: str) -> tuple[int, ...] | None:
     match = _VERSION_PREFIX.match(version)
     return tuple(int(p) for p in match.group(1).split(".")) if match else None
 
@@ -991,12 +997,12 @@ def fixed_versions(
                 for event in version_range.get("events") or []:
                     if isinstance(event, dict) and event.get("fixed"):
                         fixed.add(str(event["fixed"]))
-    floors = [t for t in (_version_tuple(v) for v in installed) if t is not None]
+    floors = [t for t in (version_tuple(v) for v in installed) if t is not None]
     if floors and len(floors) == len(installed):
         floor = min(floors)
-        above = {f for f in fixed if (_version_tuple(f) or (10**9,)) > floor}
+        above = {f for f in fixed if (version_tuple(f) or (10**9,)) > floor}
         fixed = above or fixed
-    return sorted(fixed, key=lambda v: (_version_tuple(v) or (10**9,), v))
+    return sorted(fixed, key=lambda v: (version_tuple(v) or (10**9,), v))
 
 
 # -- findings ----------------------------------------------------------------------
@@ -1023,15 +1029,15 @@ def lowest_version_with_every_fix(fix_lists: list[list[str]]) -> str | None:
     """
     parsed: list[list[tuple[int, ...]]] = []
     for fixes in fix_lists:
-        tuples = [_version_tuple(f) for f in fixes]
+        tuples = [version_tuple(f) for f in fixes]
         if any(t is None for t in tuples):
             return None
         parsed.append([t for t in tuples if t is not None])
     candidates = sorted(
-        {f for fixes in fix_lists for f in fixes}, key=lambda v: (_version_tuple(v) or (), v)
+        {f for fixes in fix_lists for f in fixes}, key=lambda v: (version_tuple(v) or (), v)
     )
     for candidate in candidates:
-        version = _version_tuple(candidate) or ()
+        version = version_tuple(candidate) or ()
         if all(
             any(f[0] == version[0] and f <= version for f in fixes) or version >= max(fixes)
             for fixes in parsed
@@ -1078,7 +1084,7 @@ def _vuln_findings(
             advisories = [details[i] for i in returned if details.get(i)]
             versions = sorted(
                 set().union(*(affected_versions[i] for i in returned)),
-                key=lambda v: (_version_tuple(v) or (), v),
+                key=lambda v: (version_tuple(v) or (), v),
             )
             severity, source, score = advisory_severity(advisories)
             record: dict[str, Any] = {

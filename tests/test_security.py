@@ -758,7 +758,9 @@ def _drafts(*rows):
 
 
 def _issue_gh(*repos):
-    return FakeGH(routes={f"repos/octo/{repo}/issues": [] for repo in repos})
+    return FakeGH(
+        routes={f"repos/octo/{repo}/{what}": [] for repo in repos for what in ("issues", "pulls")}
+    )
 
 
 def test_an_issue_on_a_public_repo_naming_a_private_repo_is_blocked():

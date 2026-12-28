@@ -14,6 +14,7 @@ class FakeGH:
         A value that is a GHError instance is raised instead of returned.
         A callable value is called with params and its result returned.
     files: {("repo", "path/to/file"): "text"} backs file() and ls().
+        ("repo", "path/to/file", "ref") overrides it for file() at that ref.
 
     Unknown API paths raise GHError(status=404), like GitHub does.
     Every call is appended to .calls as (method_name, path, params).
@@ -23,7 +24,7 @@ class FakeGH:
         self,
         owner: str = "octo",
         routes: dict[str, Any] | None = None,
-        files: dict[tuple[str, str], str] | None = None,
+        files: dict[tuple[str, ...], str] | None = None,
     ) -> None:
         self.owner = owner
         self.routes = dict(routes or {})
@@ -76,7 +77,7 @@ class FakeGH:
         if ref:
             check_ref(ref)
         self.calls.append(("file", f"{repo}:{path}", None))
-        return self.files.get((repo, path))
+        return self.files.get((repo, path, ref or ""), self.files.get((repo, path)))
 
     def ls(self, repo: str, path: str = "", ref: str | None = None) -> list[str]:
         check_segment(repo, "repo")
@@ -87,7 +88,7 @@ class FakeGH:
         self.calls.append(("ls", f"{repo}:{path}", None))
         prefix = f"{path.rstrip('/')}/" if path else ""
         names: set[str] = set()
-        for (file_repo, file_path) in self.files:
+        for file_repo, file_path, *_ in self.files:
             if file_repo != repo or not file_path.startswith(prefix):
                 continue
             rest = file_path[len(prefix):]

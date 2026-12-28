@@ -476,6 +476,8 @@ class ProposedIssue:
     key: str                       # "<repo>:<kind of fix>", what the marker is made from
     finding_ids: tuple[str, ...]
     severity: str                  # of the worst finding it would fix
+    branch: str                    # the default branch
+    fix: openwork.Fix | None       # how to tell that the work is done
 
 def draft(facts: Facts, min_severity: str = "medium") -> list[ProposedIssue]
 ```
@@ -496,6 +498,21 @@ Needs the owner, Reserves; Goal, Why, What to build, Tests and docs, Done when).
 - The agent used to draft these. On its first run in Actions it drafted none out
   of seven candidates, and what it wrote had to be treated as hostile.
 
+## Open work (`src/muster/openwork.py`)
+
+Each prompt carries a `Fix`: the files it is about, and a function that says
+whether the problem is gone, given a reader for one commit. `OpenWork.status`
+runs it on the default branch and then on the head of each open pull request
+that changes one of those files. It uses the collectors' own parsers.
+
+- Only a full fix skips a prompt. A file that is missing or does not parse is no
+  proof of one.
+- A pull request counts only when its head is in the same repo, since anyone can
+  open one from a fork and it would otherwise hold back an issue.
+- A red workflow is looked up by its latest decisive run on the default branch,
+  leaving out `pull_request` events, whose branch name a fork chooses.
+- A read that fails stops the plan, as it does for the list of open issues.
+
 ## Issues (`src/muster/issues.py`)
 
 ```python
@@ -508,6 +525,8 @@ class PlannedIssue:
     existing_url: str | None   # set when an open issue already carries the marker or the same title
     visibility: str = "unknown"   # of the target: "public", "private", or "unknown"
     blocked: str | None = None    # why it will not be filed, when it will not
+    done: str | None = None       # why there is nothing left to file
+    overlaps: tuple[str, ...] = ()   # open pull requests on the same files
 
 def plan_issues(proposals: Iterable[ProposedIssue], gh: GH, repos: Iterable[Repo] | None = None, *,
                 allow_private_mentions: bool = False) -> list[PlannedIssue]
@@ -525,7 +544,7 @@ sha256 over the owner and, in order, the repo, title, and body of every issue
 that would be created. `file_issues` with `yes=False` only prints: each
 target with its visibility, each body line behind a `  | ` prefix, and blocked
 issues loudly on both streams. With `yes=True` it runs `gh issue create` for
-entries without `existing_url` or `blocked`, one at a time, stops at the first
+entries without `existing_url`, `blocked`, or `done`, one at a time, stops at the first
 failure, and returns the URLs it created. It is the only code in the package
 that writes to GitHub.
 

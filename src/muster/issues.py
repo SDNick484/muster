@@ -28,10 +28,12 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from muster.gh import GHError, check_segment
+from muster.openwork import OpenWork
 from muster.text import ZWSP, issue_link_allowed, log_line, neutralize_at
 
 if TYPE_CHECKING:
@@ -44,6 +46,7 @@ TITLE_LIMIT = 200
 BODY_LIMIT = 20_000
 CREATE_TIMEOUT_S = 60.0
 DIGEST_CHARS = 16
+WORKERS = 8  # repos checked for open work at once
 ISSUES_OFF = "issues are turned off in this repo"
 # Rounds of removal before the neutralizers run. Each round can expose
 # something the last one built (`<<b>img>` leaves `<img>`); text nested
@@ -109,10 +112,12 @@ class PlannedIssue:
     existing_url: str | None  # set when an open issue already carries the marker or the title
     visibility: str = "unknown"  # of the target repo: "public", "private", or "unknown"
     blocked: str | None = None  # why this issue will not be filed, when it will not
+    done: str | None = None  # why there is nothing left to file (see muster.openwork)
+    overlaps: tuple[str, ...] = ()  # open pull requests that change the same files
 
     @property
     def to_create(self) -> bool:
-        return not self.existing_url and not self.blocked
+        return not (self.existing_url or self.blocked or self.done)
 
 
 def marker_for(key: str) -> str:
@@ -332,7 +337,8 @@ def plan_issues(
     when the fleet is not known at all. This is the last check before a
     draft becomes public. `allow_private_mentions` lifts the block; the
     visibility is still recorded. A repo with issues turned off blocks its
-    own drafts and no others.
+    own drafts and no others. A draft whose work is already on the default
+    branch, or in an open pull request, is marked done and not created.
 
     Otherwise raises GHError for an unsafe repo name, or when open issues
     cannot be listed: without that list there is no way to know whether the
@@ -343,6 +349,7 @@ def plan_issues(
     private = {name for name, repo in (known or {}).items() if repo.private}
     owner = gh.owner
     planned: list[PlannedIssue] = []
+    to_check: dict[str, list[tuple[PlannedIssue, ProposedIssue]]] = {}
     cache: dict[str, list[dict[str, Any]]] = {}
     seen: set[tuple[str, str]] = set()
     closed: set[str] = set()  # repos with issues turned off
@@ -400,6 +407,17 @@ def plan_issues(
                 blocked=blocked,
             )
         )
+        if proposal.fix is not None and planned[-1].to_create:
+            to_check.setdefault(repo, []).append((planned[-1], proposal))
+
+    def check(rows: list[tuple[PlannedIssue, ProposedIssue]]) -> None:
+        work = OpenWork(gh)
+        for issue, proposal in rows:
+            status = work.status(issue.repo, proposal.branch, proposal.fix)
+            issue.done, issue.overlaps = status.done, tuple(status.overlaps)
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        list(pool.map(check, to_check.values()))  # one repo at a time each; raises
     return planned
 
 
@@ -479,6 +497,12 @@ def file_issues(
             _say(f"skip: already open at {issue.existing_url}")
             print()
             continue
+        if issue.done:
+            _say(f"skip: {issue.done}")
+            print()
+            continue
+        for url in issue.overlaps:
+            _say(f"note: an open pull request changes the same files, but not all of this: {url}")
         if issue.blocked:
             for error in (False, True):
                 _say(

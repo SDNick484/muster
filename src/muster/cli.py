@@ -456,6 +456,7 @@ def cmd_file(config: Config, args: argparse.Namespace) -> int:
     digest = plan_digest(planned, config.owner)
     to_create = sum(1 for issue in planned if issue.to_create)
     blocked = sum(1 for issue in planned if issue.blocked and not issue.existing_url)
+    skipped = len(planned) - to_create - blocked
     if args.yes and args.plan.strip().lower() != digest:
         _err(
             f"muster: the plan is {digest}, not {args.plan}: what would be filed now is not"
@@ -474,7 +475,7 @@ def cmd_file(config: Config, args: argparse.Namespace) -> int:
             " reasons are above"
         )
     if not args.yes:
-        _out(f"plan {digest}: {to_create} to create, {blocked} blocked, {len(planned)} drafted")
+        _out(f"plan {digest}: {to_create} to create, {blocked} blocked, {skipped} skipped")
         if to_create:
             command = ["muster", "file"]
             if args.match:

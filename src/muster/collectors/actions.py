@@ -161,7 +161,7 @@ def _steps(job: dict[Any, Any]) -> list[dict[Any, Any]]:
     return [step for step in steps if isinstance(step, dict)]
 
 
-def _uses(doc: dict[Any, Any]) -> list[str]:
+def uses_in(doc: dict[Any, Any]) -> list[str]:
     """Every `uses:` in the workflow: steps and reusable-workflow jobs."""
     found: list[str] = []
     for job in _jobs(doc).values():
@@ -212,7 +212,7 @@ def _is_external_reusable(uses: str) -> bool:
     return not uses.startswith("./") and "/.github/workflows/" in uses
 
 
-def _lacks_permissions(doc: dict[Any, Any]) -> bool:
+def lacks_permissions(doc: dict[Any, Any]) -> bool:
     if "permissions" in doc:
         return False
     jobs = _jobs(doc)
@@ -403,13 +403,13 @@ def _collect_repo(ctx: Context, repo: Repo) -> list[Finding]:
             )
             continue
 
-        for uses in _uses(doc):
+        for uses in uses_in(doc):
             if _is_external_reusable(uses):
                 external_reusable = True
             if not is_pinned(uses, trusted):
                 unpinned.setdefault(uses, set()).add(file)
 
-        if _lacks_permissions(doc):
+        if lacks_permissions(doc):
             no_permissions.append(file)
 
         refs = _pr_target_checkout(doc)
