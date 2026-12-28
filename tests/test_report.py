@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from muster.models import CollectorError, Facts, Finding, Repo
+from muster.prompts import ProposedIssue
 from muster.report import (
     BADGE_COLORS,
     PAGE_COLORS,
@@ -32,20 +33,11 @@ class BriefItem:
 
 
 @dataclass
-class ProposedIssue:
-    repo: str
-    title: str
-    body: str
-    finding_ids: list[str]
-
-
-@dataclass
 class Brief:
     mode: str = "agent"
     headline: str = "One thing needs you today"
     summary: str = "A short paragraph."
     items: list[BriefItem] = field(default_factory=list)
-    proposed_issues: list[ProposedIssue] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     model: str | None = "claude-test"
     cost_usd: float | None = 0.37
@@ -338,25 +330,17 @@ def test_fleet_wide_error_or_skipped_collector_qualifies_the_clean_line():
 # -- proposed issues and spend ----------------------------------------------------
 
 
-def test_proposed_issues_body_is_collapsed_in_html_and_indented_in_markdown():
+def test_prompts_ready_to_file_are_listed_without_their_bodies():
     f = finding()
-    body = "Context\n\nDo the thing with `uv lock`.\n<b>bold</b> @someone\n"
-    brief = Brief(proposed_issues=[ProposedIssue("widget", "Prompt: Fix the build", body, [f.id])])
+    prompt = ProposedIssue("widget", "Prompt: Fix the build", "BODY TEXT", "k", (f.id,), "high")
     diff = Diff(persisting=[f], first_seen={f.id: NOW})
-    markdown, page = both(facts([f]), diff, brief)
-    assert "### Prompt: Fix the build" in markdown
-    assert "Repo: widget \u00b7 covers 1 finding" in markdown
-    assert (
-        "\n\n    Context\n\n    Do the thing with `uv lock`.\n    <b>bold</b> @someone\n"
-        in markdown
-    )
-    assert "<details><summary><b>Prompt: Fix the build</b>" in page
-    assert (
-        "<pre>Context\n\nDo the thing with `uv lock`.\n&lt;b&gt;bold&lt;/b&gt; @someone</pre>"
-        in page
-    )
-    assert "<b>bold</b>" not in page
-    assert "<details open" not in page
+    markdown = render_markdown(facts([f]), diff, Brief(), spend(), [prompt])
+    page = render_html(facts([f]), diff, Brief(), spend(), [prompt])
+    assert "## Ready to file (1)" in markdown
+    assert "- HIGH \u00b7 widget \u00b7 Fix the build \u00b7 covers 1 finding" in markdown
+    assert "<b>Fix the build</b>" in page and "<code>muster file</code>" in page
+    assert "BODY TEXT" not in markdown + page
+    assert "Ready to file" not in "".join(both(facts([f]), diff))
 
 
 def test_spend_for_an_agent_run():
@@ -403,6 +387,9 @@ def test_spend_warns_when_projection_passes_the_budget():
 # -- untrusted text ---------------------------------------------------------------
 
 
+EVIL_PROMPTS = [ProposedIssue("widget", f"Prompt: {EVIL}", EVIL, "k", ("a:b:c",), "low")]
+
+
 def injected():
     bad = finding(
         "backlog",
@@ -417,7 +404,6 @@ def injected():
         headline=f"Headline {EVIL}",
         summary=f"Summary {EVIL}",
         items=[BriefItem(EVIL, "high", [bad.id], EVIL, EVIL)],
-        proposed_issues=[ProposedIssue("widget", f"Prompt: {EVIL}", EVIL, [bad.id])],
         notes=[EVIL],
     )
     errors = [CollectorError("backlog", "widget", EVIL)]
@@ -427,7 +413,7 @@ def injected():
 
 def test_injection_is_escaped_in_html():
     f, diff, brief = injected()
-    page = render_html(f, diff, brief, spend())
+    page = render_html(f, diff, brief, spend(), EVIL_PROMPTS)
     assert "&lt;script&gt;alert(1)&lt;/script&gt; | @someone [x](javascript:alert(1))" in page
     assert "<script" not in page.lower()
     assert not re.search(r"""href\s*=\s*["']?\s*javascript:""", page, re.IGNORECASE)
@@ -440,10 +426,8 @@ def test_injection_is_escaped_in_html():
 
 def test_injection_is_neutralized_in_markdown():
     f, diff, brief = injected()
-    markdown = render_markdown(f, diff, brief, spend())
-    body_block = "    " + EVIL
-    assert body_block in markdown  # the issue body sits in a literal indented block
-    rest = markdown.replace(body_block, "")
+    markdown = render_markdown(f, diff, brief, spend(), EVIL_PROMPTS)
+    rest = markdown
     assert "<script" not in rest
     assert "@someone" not in rest
     assert "[x](" not in rest
@@ -546,7 +530,6 @@ def rich():
     )
     brief = Brief(
         items=[BriefItem("Upgrade it", "critical", [new.id], "Because.", "Do it.")],
-        proposed_issues=[ProposedIssue("widget-01", "Prompt: Upgrade it", "Body.", [new.id])],
         notes=["A note."],
     )
     errors = [CollectorError("deps", "widget-03", "HTTP 502")]
@@ -556,7 +539,7 @@ def rich():
 
 def test_html_is_self_contained():
     f, diff, brief = rich()
-    page = render_html(f, diff, brief, spend())
+    page = render_html(f, diff, brief, spend(), EVIL_PROMPTS)
     assert page.startswith("<!doctype html>")
     assert "<script" not in page.lower()
     assert "<link" not in page.lower() and "<img" not in page.lower()
@@ -581,7 +564,7 @@ def test_html_is_self_contained():
 
 def test_severity_is_always_a_text_label():
     f, diff, brief = rich()
-    page = render_html(f, diff, brief, spend())
+    page = render_html(f, diff, brief, spend(), EVIL_PROMPTS)
     for severity, label in re.findall(r'<span class="badge (\w+)">([^<]*)</span>', page):
         assert label == severity.upper()
     assert page.count('class="badge') >= 5

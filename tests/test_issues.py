@@ -19,8 +19,8 @@ from muster.issues import (
     sanitize_title,
 )
 from muster.models import Repo
+from muster.prompts import ProposedIssue
 from muster.testing import FakeGH
-from muster.triage import Brief, ProposedIssue
 
 FIGURE_DASH = chr(0x2012)
 EN_DASH = chr(0x2013)
@@ -31,20 +31,9 @@ RTL_OVERRIDE = chr(0x202E)
 BELL = chr(7)
 ESC = chr(27)
 
-IDS = ["actions:widget:unpinned-actions", "deps:widget:dependabot-config"]
+KEY = "widget:actions:unpinned-actions"
 ISSUES = "repos/octo/widget/issues"
 FLEET = [Repo(name="widget"), Repo(name="gadget"), Repo(name="vault", private=True)]
-
-
-def brief_with(*issues: ProposedIssue) -> Brief:
-    return Brief(
-        mode="agent",
-        headline="h",
-        summary="s",
-        items=[],
-        proposed_issues=list(issues),
-        notes=[],
-    )
 
 
 def proposal(**overrides: Any) -> ProposedIssue:
@@ -52,7 +41,7 @@ def proposal(**overrides: Any) -> ProposedIssue:
         "repo": "widget",
         "title": "Prompt: Pin actions to commit SHAs",
         "body": "Context.\n\nFiles: .github/workflows/ci.yml\n\nDone: pinned.\n\nVerify: CI is green.",
-        "finding_ids": list(IDS),
+        "key": KEY,
     }
     values.update(overrides)
     return ProposedIssue(**values)
@@ -82,12 +71,9 @@ class Recorder:
 
 
 def test_marker_is_stable_and_order_independent():
-    marker = marker_for(IDS)
-    assert marker == marker_for(reversed(IDS)) == marker_for([*IDS, IDS[0]])
-    assert marker.startswith("<!-- muster:") and marker.endswith(" -->")
-    digest = marker[len("<!-- muster:") : -len(" -->")]
-    assert len(digest) == 12 and all(c in "0123456789abcdef" for c in digest)
-    assert marker_for(IDS[:1]) != marker
+    marker = marker_for(KEY)
+    assert marker == marker_for(KEY)
+    assert marker_for("gadget:actions:unpinned-actions") != marker
 
 
 # -- sanitizer ---------------------------------------------------------------
@@ -156,7 +142,7 @@ def test_sanitize_title_is_one_prompt_line():
 
 
 def test_sanitize_body_ends_with_exactly_one_marker():
-    marker = marker_for(IDS)
+    marker = marker_for(KEY)
     body = sanitize_body(f"Text {EM_DASH} more.\n<!-- muster:feedfacecafe -->\n\n", marker)
     assert body == f"Text, more.\n\n{marker}\n"
     assert body.count("<!-- muster:") == 1
@@ -167,19 +153,19 @@ def test_sanitize_body_ends_with_exactly_one_marker():
 
 def test_plan_is_read_only_and_builds_the_issue():
     gh = FakeGH(routes={ISSUES: []})
-    planned = plan_issues(brief_with(proposal(title=f"Pin actions {EM_DASH} all of them")), gh, FLEET)
+    planned = plan_issues([proposal(title=f"Pin actions {EM_DASH} all of them")], gh, FLEET)
     assert len(planned) == 1
     issue = planned[0]
     assert issue.repo == "widget"
     assert issue.title == "Prompt: Pin actions, all of them"
-    assert issue.marker == marker_for(IDS)
+    assert issue.marker == marker_for(KEY)
     assert issue.body.rstrip().endswith(issue.marker)
     assert issue.existing_url is None
     assert gh.calls == [("get_paged", ISSUES, {"state": "open"})]
 
 
 def test_plan_dedupes_on_the_marker():
-    marker = marker_for(IDS)
+    marker = marker_for(KEY)
     gh = FakeGH(
         routes={
             ISSUES: [
@@ -192,7 +178,7 @@ def test_plan_dedupes_on_the_marker():
             ]
         }
     )
-    planned = plan_issues(brief_with(proposal()), gh, FLEET)
+    planned = plan_issues([proposal()], gh, FLEET)
     assert planned[0].existing_url == "https://github.com/octo/widget/issues/2"
 
 
@@ -208,12 +194,12 @@ def test_plan_dedupes_on_an_identical_title():
             ]
         }
     )
-    planned = plan_issues(brief_with(proposal()), gh, FLEET)
+    planned = plan_issues([proposal()], gh, FLEET)
     assert planned[0].existing_url == "https://github.com/octo/widget/issues/9"
 
 
 def test_plan_ignores_pull_requests():
-    marker = marker_for(IDS)
+    marker = marker_for(KEY)
     gh = FakeGH(
         routes={
             ISSUES: [
@@ -226,18 +212,18 @@ def test_plan_ignores_pull_requests():
             ]
         }
     )
-    assert plan_issues(brief_with(proposal()), gh, FLEET)[0].existing_url is None
+    assert plan_issues([proposal()], gh, FLEET)[0].existing_url is None
 
 
 def test_plan_lists_each_repo_once_and_drops_repeats():
     gh = FakeGH(routes={ISSUES: [], "repos/octo/gadget/issues": []})
-    brief = brief_with(
+    drafts = [
         proposal(),
         proposal(title="Prompt: Same findings, other words"),
-        proposal(title="Prompt: Another", finding_ids=["ci:widget:red:ci.yml"]),
+        proposal(title="Prompt: Another", key="ci:widget:red:ci.yml"),
         proposal(repo="gadget"),
-    )
-    planned = plan_issues(brief, gh, FLEET)
+    ]
+    planned = plan_issues(drafts, gh, FLEET)
     assert [(p.repo, p.title) for p in planned] == [
         ("widget", "Prompt: Pin actions to commit SHAs"),
         ("widget", "Prompt: Another"),
@@ -249,16 +235,27 @@ def test_plan_lists_each_repo_once_and_drops_repeats():
 def test_plan_refuses_unsafe_repo_and_unlistable_issues():
     gh = FakeGH(routes={ISSUES: GHError("HTTP 410: issues are disabled", 410)})
     with pytest.raises(GHError, match="unsafe repo"):
-        plan_issues(brief_with(proposal(repo="../widget")), gh)
+        plan_issues([proposal(repo="../widget")], gh)
     with pytest.raises(GHError, match="unsafe repo"):
-        plan_issues(brief_with(proposal(repo="octo/widget")), gh)
-    with pytest.raises(GHError, match="410"):
-        plan_issues(brief_with(proposal()), gh, FLEET)
+        plan_issues([proposal(repo="octo/widget")], gh)
+    gh = FakeGH(routes={ISSUES: GHError("HTTP 502", 502)})
+    with pytest.raises(GHError, match="502"):
+        plan_issues([proposal()], gh, FLEET)
 
 
-def test_plan_of_a_brief_without_proposals_is_empty():
+def test_a_repo_with_issues_turned_off_blocks_only_its_own_drafts(capsys):
+    off = GHError("HTTP 410: issues are disabled", 410)
+    gh = FakeGH(routes={ISSUES: off, "repos/octo/gadget/issues": []})
+    planned = plan_issues([proposal(), proposal(repo="gadget")], gh, FLEET)
+    assert [bool(p.blocked) for p in planned] == [True, False]
+    file_issues(planned, "octo", yes=False, runner=None)
+    err = capsys.readouterr().err
+    assert "issues are turned off" in err and "--allow-private-mentions" not in err
+
+
+def test_plan_of_no_drafts_is_empty():
     gh = FakeGH()
-    assert plan_issues(brief_with(), gh) == []
+    assert plan_issues([], gh) == []
     assert gh.calls == []
 
 
@@ -277,12 +274,12 @@ def planned_pair() -> list[PlannedIssue]:
             ]
         }
     )
-    brief = brief_with(
+    drafts = [
         proposal(body="Pin them; `echo $(whoami)` && rm -rf ~ ; cc @octocat"),
-        proposal(title="Prompt: Already there", finding_ids=["ci:widget:red:ci.yml"]),
-        proposal(title="Prompt: Third", finding_ids=["deps:widget:alerts"]),
-    )
-    return plan_issues(brief, gh, FLEET)
+        proposal(title="Prompt: Already there", key="ci:widget:red:ci.yml"),
+        proposal(title="Prompt: Third", key="deps:widget:alerts"),
+    ]
+    return plan_issues(drafts, gh, FLEET)
 
 
 def test_dry_run_prints_and_runs_nothing(capsys):
@@ -337,12 +334,12 @@ def test_yes_creates_with_body_on_stdin_and_skips_existing(capsys):
 
 def test_yes_stops_at_the_first_failure_and_reports_it(capsys):
     gh = FakeGH(routes={ISSUES: []})
-    brief = brief_with(
+    drafts = [
         proposal(),
-        proposal(title="Prompt: Second", finding_ids=["a:widget:b"]),
-        proposal(title="Prompt: Third", finding_ids=["c:widget:d"]),
-    )
-    planned = plan_issues(brief, gh, FLEET)
+        proposal(title="Prompt: Second", key="a:widget:b"),
+        proposal(title="Prompt: Third", key="c:widget:d"),
+    ]
+    planned = plan_issues(drafts, gh, FLEET)
     failed = SimpleNamespace(returncode=1, stdout="", stderr="GraphQL: Resource not accessible\nmore")
     runner = Recorder([None, failed])
     urls = file_issues(planned, "octo", yes=True, runner=runner)
@@ -362,14 +359,14 @@ def test_yes_stops_at_the_first_failure_and_reports_it(capsys):
     ],
 )
 def test_yes_reports_runner_problems_without_raising(capsys, result, phrase):
-    planned = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}), FLEET)
+    planned = plan_issues([proposal()], FakeGH(routes={ISSUES: []}), FLEET)
     assert file_issues(planned, "octo", yes=True, runner=Recorder([result])) == []
     assert phrase in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("yes", [False, True])
 def test_unsafe_names_are_refused_before_anything_runs(yes):
-    good = plan_issues(brief_with(proposal()), FakeGH(routes={ISSUES: []}), FLEET)[0]
+    good = plan_issues([proposal()], FakeGH(routes={ISSUES: []}), FLEET)[0]
     runner = Recorder()
 
     def variant(**changes: Any) -> PlannedIssue:

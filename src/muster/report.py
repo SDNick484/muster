@@ -13,7 +13,7 @@ into a GitHub issue or a job summary.
 
 Layout, top to bottom: headline and summary, a count strip, "Do first",
 new, resolved, left the fleet, still open, could not check, the fleet table,
-proposed issues, and spend. Empty sections are left out. On the first recorded
+prompts ready to file, and spend. Empty sections are left out. On the first recorded
 run everything is new by definition, so the findings are shown once as a
 baseline instead of as a wall of "new".
 
@@ -30,7 +30,7 @@ from __future__ import annotations
 import html
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -51,6 +51,7 @@ from muster.text import ZWSP, link_host_allowed, neutralize_at, one_line
 
 if TYPE_CHECKING:
     from muster.accept import Accepted
+    from muster.prompts import ProposedIssue
     from muster.state import Diff, SpendSummary
     from muster.triage import Brief
 
@@ -66,6 +67,11 @@ ADVISORY_CHARS = 110
 DETAIL_CHARS = 240
 TITLE_CHARS = 200
 SEP = " \u00b7 "  # middle dot
+FILE_HINT = (
+    "Prompts for a coding agent, written from the findings above. `muster file` shows them in"
+    " full, skips what is already open, and creates nothing until told to."
+)
+FILE_HINT_HTML = FILE_HINT.replace("`muster file`", "<code>muster file</code>")
 
 _WORST_FIRST = tuple(reversed(SEVERITIES))
 
@@ -754,7 +760,13 @@ def _md_rows(groups: list[tuple[str, list[_Row]]], out: list[str]) -> None:
         out.append("")
 
 
-def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> str:
+def render_markdown(
+    facts: Facts,
+    diff: Diff,
+    brief: Brief,
+    spend: SpendSummary,
+    prompts: Sequence[ProposedIssue] = (),
+) -> str:
     view = _view(facts, diff, brief)
     out: list[str] = [f"# muster{SEP}{md(view.owner)}{SEP}{view.day}", ""]
     out += [f"**{md(view.headline)}**", ""]
@@ -849,16 +861,15 @@ def render_markdown(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary)
         if view.clean:
             out += [_clean_line(view, md), ""]
 
-    if brief.proposed_issues:
-        out += [f"## Proposed issues ({len(brief.proposed_issues)})", ""]
-        out += ["Drafts only. Nothing is filed until `muster file --yes` is run.", ""]
-        for issue in brief.proposed_issues:
-            covers = _plural(len(issue.finding_ids or []), "finding")
-            out += [f"### {md(issue.title)}", "", f"Repo: {md(issue.repo)}{SEP}covers {covers}", ""]
-            body = _block(issue.body)
-            if body:
-                out += ["    " + line if line else "" for line in body]
-                out.append("")
+    if prompts:
+        out += [f"## Ready to file ({len(prompts)})", "", FILE_HINT, ""]
+        for prompt in prompts:
+            covers = "covers " + _plural(len(prompt.finding_ids), "finding")
+            out.append(
+                f"- {prompt.severity.upper()}{SEP}{md(prompt.repo)}{SEP}"
+                f"{md(prompt.title.removeprefix('Prompt: '))}{SEP}{covers}"
+            )
+        out.append("")
 
     out += ["## Spend", ""]
     lines, warning, _percent = _spend_lines(brief, spend)
@@ -1152,7 +1163,13 @@ def _html_rows(groups: list[tuple[str, list[_Row]]], out: list[str], *, fold_inf
         out.append("</details>" if fold else "</div>")
 
 
-def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> str:
+def render_html(
+    facts: Facts,
+    diff: Diff,
+    brief: Brief,
+    spend: SpendSummary,
+    prompts: Sequence[ProposedIssue] = (),
+) -> str:
     view = _view(facts, diff, brief)
     unchecked = view.unchecked
     sections = {
@@ -1329,22 +1346,18 @@ def render_html(facts: Facts, diff: Diff, brief: Brief, spend: SpendSummary) -> 
             out.append(f'<p class="note">{_clean_line(view, e)}</p>')
         out.append("</section>")
 
-    if brief.proposed_issues:
+    if prompts:
         out.append(
-            '<section id="issues"><h2>Proposed issues '
-            f'<span class="n">{len(brief.proposed_issues)}</span></h2>'
-            '<p class="note">Drafts only. Nothing is filed until <code>muster file --yes</code> '
-            "is run.</p>"
+            f'<section id="issues"><h2>Ready to file <span class="n">{len(prompts)}</span></h2>'
+            f'<p class="note">{FILE_HINT_HTML}</p><ul>'
         )
-        for issue in brief.proposed_issues:
-            covers = _plural(len(issue.finding_ids or []), "finding")
-            body = html.escape("\n".join(_block(issue.body)), quote=True)
+        for prompt in prompts:
+            covers = "covers " + _plural(len(prompt.finding_ids), "finding")
             out.append(
-                f"<details><summary><b>{e(_short(_clean(issue.title), TITLE_CHARS))}</b>"
-                f'<span class="meta">{e(issue.repo)}{SEP}covers {covers}</span></summary>'
-                f"<pre>{body}</pre></details>"
+                f"<li>{_badge(prompt.severity)} <b>{e(prompt.title.removeprefix('Prompt: '))}</b>"
+                f'<span class="meta">{e(prompt.repo)}{SEP}{covers}</span></li>'
             )
-        out.append("</section>")
+        out.append("</ul></section>")
 
     lines, warning, percent = _spend_lines(brief, spend)
     out.append('<section id="spend"><h2>Spend</h2>')

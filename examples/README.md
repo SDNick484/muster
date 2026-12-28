@@ -79,7 +79,7 @@ upload path into the Actions cache; the first-seen dates start over.
 | Red at "Roll call", exit 2 | Nothing was recorded: bad config, a bad `MUSTER_PACE`, or a token that is expired or cannot list the repos. | Fix it and run again. |
 | Red at "Fail when the brief is incomplete", exit 3 | The brief was published, but a collector could not check the fleet. | Read "Could not check". Treat the brief as unknown, not as clean. |
 
-## File the issues a nightly brief drafted
+## File issues from a nightly run
 
 The job never files anything. Fetch the run's artifact to a machine where `gh`
 can create issues, read the plan, and file it from there:
@@ -90,6 +90,9 @@ gh run download RUN_ID --repo OWNER/ops --name brief-RUN_ID --dir nightly
 MUSTER_STATE_DIR=nightly muster file
 MUSTER_STATE_DIR=nightly muster file --yes --plan DIGEST
 ```
+
+Add a pattern such as `'vulns:*'`, or `--min-severity low`, to choose what to
+file. The dry run prints the exact command to repeat.
 
 ## Recover from a lost history
 

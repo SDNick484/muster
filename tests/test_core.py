@@ -646,18 +646,18 @@ def test_file_yes_exits_1_when_a_create_fails(muster, monkeypatch, capsys):
     import json
 
     from muster import issues
-    from muster.triage import Brief, ProposedIssue
 
     run, _world, state = muster
-    proposed = [
-        ProposedIssue("widget", "Prompt: fix ci", "body", ["ci:widget:red:ci.yml"]),
-        ProposedIssue("gadget", "Prompt: fix ci too", "body", ["ci:gadget:red:ci.yml"]),
+    findings = [
+        Finding("ci", repo, "red:ci.yml", "high", "CI is red", evidence={"workflow": "ci.yml", "run_id": 1})
+        for repo in ("widget", "gadget")
     ]
+    facts = Facts("2026-06-01T12:00:00+00:00", "octo", [Repo("widget"), Repo("gadget")], findings)
     state.mkdir()
-    (state / "brief.json").write_text(json.dumps(Brief("agent", "h", "s", [], proposed, []).to_dict()))
-    monkeypatch.setattr(issues, "plan_issues", lambda brief, gh, repos=None, **options: [
+    (state / "facts.json").write_text(json.dumps(facts.to_dict()))
+    monkeypatch.setattr(issues, "plan_issues", lambda drafts, gh, repos=None, **options: [
         issues.PlannedIssue(p.repo, p.title, "body\n\n<!-- muster:abc -->", "<!-- muster:abc -->", None)
-        for p in brief.proposed_issues
+        for p in drafts
     ])
     outcomes = iter([(0, "https://github.com/octo/widget/issues/7\n"), (1, "")])
 

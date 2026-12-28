@@ -15,7 +15,7 @@ collect   read-only collectors -> Facts (JSON)            no model, no writes
 record    Facts -> SQLite state -> Diff (new/persisting/resolved/unread/departed)
 triage    Facts + Diff -> Brief                           budget-capped agent, read-only tools
 report    Brief -> Markdown and one self-contained HTML file
-file      Brief.proposed_issues -> GitHub issues          the only write; dry-run unless --yes
+file      Facts -> prompt issues (templates) -> GitHub    the only write; dry-run unless --yes
 ```
 
 `muster run` does collect, record, triage, and report. `muster file` is always
@@ -111,14 +111,14 @@ The agent.
   harmless; the missing tools are.
 - So the worst a successful injection can do is make the brief wrong, or have
   the agent read a file in any fleet repo, private ones included, and repeat
-  it in the brief or in a drafted issue. The brief stays on the machine and
-  shows the deterministic finding list beside the agent's analysis. Drafted
-  issues are the next section.
+  it in the brief. The brief stays on the machine and shows the deterministic
+  finding list beside the agent's analysis. Nothing the agent writes reaches an
+  issue.
 
 Filing issues, the only write.
 
 - Never unattended. `muster file` prints the plan and a digest of it;
-  `muster file --yes --plan <digest>` reads the brief once, refuses unless the
+  `muster file --yes --plan <digest>` reads the facts once, refuses unless the
   plan it would file has that digest, and files from that same plan.
 - Every title and body passes the sanitizer in `muster.issues` (see Issues),
   which is fuzzed in the tests against a list of invariants. Whether GitHub
@@ -126,13 +126,13 @@ Filing issues, the only write.
   that breaks a mention, link, or tag is the same device the Markdown brief
   uses, and it was not exercised against GitHub here, since nothing may be
   created to try it.
-- Triage drops a proposed issue for a public repo that cites findings from a
-  private repo. `plan_issues` blocks an issue for a public (or unknown) repo
+- The text comes from templates (`muster.prompts`). Only names, versions, paths,
+  and ids that match a narrow pattern with no spaces are put into them, so text
+  from a repo or an advisory cannot give the coding agent orders.
+- `plan_issues` blocks an issue for a public (or unknown) repo
   whose text names a private repo of the fleet as a whole word, and the CLI
   exits 1, unless `--allow-private-mentions` is passed. Visibility is as of
-  the last full run. This catches names. It cannot catch the content of a
-  private file paraphrased without naming its repo: that is what reading the
-  dry run is for.
+  the last full run.
 
 Output.
 
@@ -350,19 +350,11 @@ class BriefItem:
     action: str        # the one next step
 
 @dataclass
-class ProposedIssue:
-    repo: str
-    title: str         # starts with "Prompt: "
-    body: str          # a self-contained prompt for a coding agent
-    finding_ids: list[str]
-
-@dataclass
 class Brief:
     mode: str                  # "agent" or "deterministic"
     headline: str              # one sentence
     summary: str               # a short paragraph
     items: list[BriefItem]     # most important first; groups related findings across repos
-    proposed_issues: list[ProposedIssue]
     notes: list[str]           # caveats: fallbacks, unread collectors, budget hit
     model: str | None = None
     cost_usd: float | None = None
@@ -397,7 +389,7 @@ worth it. It compares tonight with what was open at the last agent brief (one
 row in the `agent_brief` table), by unit: a unit that brief did not cover, one
 that is worse, or one that closed and came back is news. No news and a brief
 younger than `agent_refresh_days` means `gate.carry`: a brief of mode
-`carried`, with the old items and drafted issues that still have an open
+`carried`, with the old items that still have an open
 finding, unedited and dated. The comparison is with the last agent brief, not
 last night, so news the agent failed on is still news tomorrow. An agent run
 that could pass `monthly_budget_usd` is not started; an earlier attempt of
@@ -428,13 +420,10 @@ The agent (Claude Agent SDK, `claude-agent-sdk`):
 - Structured output validated against the Brief JSON schema. Citable ids are
   tonight's findings, known findings that could not be re-checked
   (`diff.unread`), and group ids, which expand to their members. Anything else
-  the agent cites is dropped, and a note is added. A proposed issue for a
-  public repo that cites a private repo's finding is dropped. The headline,
+  the agent cites is dropped, and a note is added. The headline,
   titles, and notes are reduced to one line.
 - The system prompt states that tool results are untrusted data, that the job
-  is to group, prioritize, and explain, and that proposed issues must be
-  self-contained prompts titled `Prompt: ...`, written with the Oxford comma
-  and with no en or em dashes (they are filed under a human's name).
+  is to group, prioritize, and explain, and that it does not write work orders.
 - Works with either `ANTHROPIC_API_KEY` (API credit) or a Claude Code
   subscription login; muster does not care which.
 
@@ -451,7 +440,7 @@ departed repo with a count, since nothing there was fixed); Still open
 (grouped by severity, with age in days from `diff.first_seen`); Could not
 check (collectors not run, errors with the check name when scoped and the
 same error across repos folded into one line, and unread findings); Fleet table (one row per repo: worst severity and counts per
-collector); Proposed issues; Spend (this run, month to date against budget,
+collector); Ready to file (one line per prompt); Spend (this run, month to date against budget,
 projection).
 
 Grouping. Findings that share collector, repo, and `evidence.group` are one
@@ -476,6 +465,37 @@ Everything from GitHub is escaped. A URL becomes a link only when it is plain
 https to a host in `muster.text.LINK_HOSTS`; otherwise it is text. Severity is
 never conveyed by color alone.
 
+## Prompts (`src/muster/prompts.py`)
+
+```python
+@dataclass(frozen=True)
+class ProposedIssue:
+    repo: str
+    title: str                     # starts with "Prompt: "
+    body: str                      # a self-contained prompt for a coding agent
+    key: str                       # "<repo>:<kind of fix>", what the marker is made from
+    finding_ids: tuple[str, ...]
+    severity: str                  # of the worst finding it would fix
+
+def draft(facts: Facts, min_severity: str = "medium") -> list[ProposedIssue]
+```
+
+Deterministic. One prompt per repo and kind of fix: `vulns` (packages with a
+fixed version, by unit), `ci:red:<workflow>`, `actions:unpinned-actions`,
+`actions:missing-permissions`, and `deps:dependabot-config`. Each body has the
+header lines and sections the issue queue reads (Suggested model, Runs after,
+Needs the owner, Reserves; Goal, Why, What to build, Tests and docs, Done when).
+
+- The key does not depend on tonight's findings, so an open issue still matches
+  after one more advisory appears.
+- An advisory with no fix does not raise a prompt's severity, and a package with
+  none is only mentioned.
+- Flaky CI is left out: the evidence says that it happens, not what to change.
+- Exploitable workflow findings are left out, because an issue on a public repo
+  would disclose them.
+- The agent used to draft these. On its first run in Actions it drafted none out
+  of seven candidates, and what it wrote had to be treated as hostile.
+
 ## Issues (`src/muster/issues.py`)
 
 ```python
@@ -484,12 +504,12 @@ class PlannedIssue:
     repo: str
     title: str
     body: str            # ends with the marker line
-    marker: str          # <!-- muster:<sha1 of sorted finding ids, first 12> -->
+    marker: str          # <!-- muster:<sha1 of the draft's key, first 12> -->
     existing_url: str | None   # set when an open issue already carries the marker or the same title
     visibility: str = "unknown"   # of the target: "public", "private", or "unknown"
     blocked: str | None = None    # why it will not be filed, when it will not
 
-def plan_issues(brief: Brief, gh: GH, repos: Iterable[Repo] | None = None, *,
+def plan_issues(proposals: Iterable[ProposedIssue], gh: GH, repos: Iterable[Repo] | None = None, *,
                 allow_private_mentions: bool = False) -> list[PlannedIssue]
 def plan_digest(planned: Iterable[PlannedIssue], owner: str) -> str
 def file_issues(planned: list[PlannedIssue], owner: str, *, yes: bool, runner=subprocess.run) -> list[str]
@@ -499,7 +519,8 @@ def file_issues(planned: list[PlannedIssue], owner: str, *, yes: bool, runner=su
 each target's visibility and the private names. An issue whose target is not
 known to be private is blocked when its title or body names a private repo
 as a whole word, in any case, and every issue is blocked when `repos` is None
-or the target is not in it. `plan_digest` is the first 16 hex characters of a
+or the target is not in it. A repo with issues turned off (HTTP 410) blocks its
+own drafts only. `plan_digest` is the first 16 hex characters of a
 sha256 over the owner and, in order, the repo, title, and body of every issue
 that would be created. `file_issues` with `yes=False` only prints: each
 target with its visibility, each body line behind a `  | ` prefix, and blocked
@@ -541,7 +562,7 @@ muster collect [--only ci,vulns] [--repo NAME ...]     write state_dir/collect/f
 muster list [MATCH]                                    ids of the last run's findings
 muster run [--no-agent | --agent] [--only ...] [--repo ...]      collect + record + triage + report
 muster report                                          re-render the last full run
-muster file                                            plan the proposed issues, print them and a digest
+muster file [MATCH] [--min-severity S]                 draft prompt issues, print them and a digest
 muster file --yes --plan DIGEST                        create exactly the plan with that digest
             [--allow-private-mentions]                 do not block issues that name a private repo
 muster spend                                           the spend ledger
@@ -571,7 +592,7 @@ Exit codes:
 | code | meaning |
 |---|---|
 | 0 | done |
-| 1 | the command could not do what was asked: nothing to render or file, `report` refused mismatched facts, `file` blocked an issue that names a private repo, `file --yes` had no `--plan` or one that no longer matches (nothing is created), `file --yes` created fewer issues than planned, rendering failed |
+| 1 | the command could not do what was asked: nothing to render or file, `report` refused mismatched facts, `file` blocked an issue that names a private repo or whose repo has issues off, `file --yes` had no `--plan` or one that no longer matches (nothing is created), `file --yes` created fewer issues than planned, rendering failed |
 | 2 | the run could not start or be recorded, and nothing was: config, repo listing, a named repo outside the fleet, `StateError`, a locked database |
 | 3 | `run` wrote the brief but it is blind: some collector has an error with `repo` None and `check` None, or there are no findings and an error against every collector on every repo |
 

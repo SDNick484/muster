@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `muster file` writes the `Prompt: ...` issues itself, from templates, one per
+  repo and kind of fix. It takes a pattern and `--min-severity` (default
+  medium), leaves out accepted findings, and does not file an issue again while
+  one for the same work is open. It costs nothing.
+- The agent no longer drafts issues, and the brief lists what is ready to file
+  instead of printing each draft. `brief.json` loses `proposed_issues`.
+- A repo with issues turned off no longer stops `muster file` for the others.
+
 ## 0.1.0 (2026-12-23)
 
 First release.
