@@ -6,8 +6,8 @@ Exit codes:
     1  the command could not do what was asked: nothing to render or file
        yet, `report` refused a facts.json that is not the latest run, an
        issue could not be created, `file` blocked a drafted issue (it names
-       a private repo), `file --yes` was given no plan digest or one that
-       no longer matches, or the brief could not be rendered.
+       a private repo, or issues are off in its repo), `file --yes` was given
+       no plan digest or one that no longer matches, or the brief could not be rendered.
     2  the run could not start or could not be recorded: bad config, the
        repo list could not be read, a repo named with --repo is not in the
        fleet, the state database is locked or newer than this run. Nothing
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sqlite3
 import sys
 from datetime import UTC, datetime
@@ -37,7 +38,8 @@ from pathlib import Path
 
 from muster.config import ALL_COLLECTORS, Config, ConfigError, load_config
 from muster.gh import GhCli, GHError, Pacer
-from muster.models import Facts, unit_severity, units
+from muster.models import SEVERITIES, Facts, unit_severity, units
+from muster.prompts import DEFAULT_MIN_SEVERITY
 from muster.text import log_line
 
 EXIT_OK = 0
@@ -172,10 +174,13 @@ def cmd_collect(config: Config, args: argparse.Namespace) -> int:
 
 
 def _render(out_dir: Path, facts: Facts, diff, brief, spend, *, dated: bool) -> None:
+    from muster.prompts import draft
     from muster.report import render_html, render_markdown
 
-    markdown = render_markdown(facts, diff, brief, spend)
-    html = render_html(facts, diff, brief, spend)
+    # `muster file` reads the last full run, so a partial brief offers nothing.
+    prompts = draft(facts) if dated else []
+    markdown = render_markdown(facts, diff, brief, spend, prompts)
+    html = render_html(facts, diff, brief, spend, prompts)
     targets = [(out_dir / "latest.md", markdown), (out_dir / "latest.html", html)]
     if dated:
         day = facts.generated_at[:10]
@@ -410,78 +415,84 @@ def cmd_report(config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _fleet(config: Config):
-    """The repos of the last full run, or None when there is no usable record."""
-    try:
-        return Facts.from_dict(json.loads((config.state_dir / "facts.json").read_text())).repos
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-
-
 def cmd_file(config: Config, args: argparse.Namespace) -> int:
+    from muster.accept import Rule, covering
     from muster.issues import file_issues, plan_digest, plan_issues
-    from muster.triage import Brief
+    from muster.prompts import draft
 
-    brief_path = config.state_dir / "brief.json"
-    if not brief_path.exists():
-        _err("no brief yet: run `muster run` first")
-        return EXIT_FAILED
     if args.yes and not args.plan:
         _err(
             "muster: --yes needs --plan <digest>. Run `muster file` first, read what it would"
             " create, and pass the digest it prints. Nothing was created."
         )
         return EXIT_FAILED
-    # The brief is read once. What is printed, what the digest covers, and
+    # The facts are read once. What is printed, what the digest covers, and
     # what is created all come from this one in-memory plan.
-    brief = Brief.from_dict(json.loads(brief_path.read_text()))
-    repos = _fleet(config)
-    if repos is None:
-        _err(
-            f"muster: {config.state_dir / 'facts.json'} is missing or unreadable, so the"
-            " visibility of the target repos is unknown"
+    try:
+        facts = Facts.from_dict(json.loads((config.state_dir / "facts.json").read_text()))
+    except FileNotFoundError:
+        _err("nothing to file yet: run `muster run` first")
+        return EXIT_FAILED
+    today = datetime.now(UTC).date()
+    rules = [rule for rule in config.accept_rules() if not rule.expired(today)]
+    wanted = Rule(args.match or "*", "")
+    facts.findings = [
+        f for f in facts.findings if wanted.matches(f) and covering(f, rules) is None
+    ]
+    drafts = draft(facts, args.min_severity)
+    if not drafts:
+        _out(
+            f"nothing to file: no finding of {facts.generated_at[:10]} that a pull request can"
+            f" fix is {args.min_severity} or worse"
+            + (f" and matches {args.match}" if args.match else "")
         )
+        return EXIT_OK
     planned = plan_issues(
-        brief,
+        drafts,
         _gh(config),
-        repos,
+        facts.repos,
         allow_private_mentions=args.allow_private_mentions,
     )
-    if not planned:
-        _out("the last brief proposed no issues")
-        return EXIT_OK
     digest = plan_digest(planned, config.owner)
-    wanted = sum(1 for issue in planned if issue.to_create)
+    to_create = sum(1 for issue in planned if issue.to_create)
     blocked = sum(1 for issue in planned if issue.blocked and not issue.existing_url)
     if args.yes and args.plan.strip().lower() != digest:
         _err(
             f"muster: the plan is {digest}, not {args.plan}: what would be filed now is not"
-            " what that dry run showed (a newer run replaced the brief, an issue was opened"
-            " or closed, or the flags differ). Nothing was created. Run `muster file` again"
+            " what that dry run showed (a newer run replaced the findings, an issue was opened"
+            " or closed, or the arguments differ). Nothing was created. Run `muster file` again"
             " and read the new plan."
         )
         return EXIT_FAILED
+    _out(f"from the run of {facts.generated_at[:16]}")
     urls = file_issues(planned, config.owner, yes=args.yes)
     for url in urls:
         _out(url)
     if blocked:
         _err(
-            f"muster: {blocked} issue{'' if blocked == 1 else 's'} blocked and not filed: the"
-            " text names a private repo, or the target's visibility is unknown"
+            f"muster: {blocked} issue{'' if blocked == 1 else 's'} blocked and not filed; the"
+            " reasons are above"
         )
     if not args.yes:
-        _out(f"plan {digest}: {wanted} to create, {blocked} blocked, {len(planned)} drafted")
-        if wanted:
-            flags = " --allow-private-mentions" if args.allow_private_mentions else ""
+        _out(f"plan {digest}: {to_create} to create, {blocked} blocked, {len(planned)} drafted")
+        if to_create:
+            command = ["muster", "file"]
+            if args.match:
+                command.append(args.match)
+            if args.min_severity != DEFAULT_MIN_SEVERITY:
+                command += ["--min-severity", args.min_severity]
+            command += ["--yes", "--plan", digest]
+            if args.allow_private_mentions:
+                command.append("--allow-private-mentions")
             _out(
                 "dry run: nothing was created. To file exactly what is shown above:"
-                f" muster file --yes --plan {digest}{flags}"
+                f" {shlex.join(command)}"
             )
         else:
             _out("dry run: nothing was created, and nothing would be.")
         return EXIT_FAILED if blocked else EXIT_OK
-    if len(urls) < wanted:
-        _err(f"muster: created {len(urls)} of {wanted} issues")
+    if len(urls) < to_create:
+        _err(f"muster: created {len(urls)} of {to_create} issues")
         return EXIT_FAILED
     return EXIT_FAILED if blocked else EXIT_OK
 
@@ -565,7 +576,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="re-render the last full run")
     p.set_defaults(func=cmd_report)
 
-    p = sub.add_parser("file", help="plan proposed issues; create them with --yes --plan")
+    p = sub.add_parser("file", help="draft prompt issues from findings; create with --yes --plan")
+    p.add_argument("match", nargs="?", help="only findings whose id matches, as in `muster list`")
+    p.add_argument(
+        "--min-severity",
+        choices=SEVERITIES,
+        default=DEFAULT_MIN_SEVERITY,
+        help="leave out prompts for anything milder (default: %(default)s)",
+    )
     p.add_argument(
         "--yes", action="store_true", help="actually create the issues; needs --plan"
     )

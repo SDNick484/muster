@@ -47,9 +47,7 @@ if TYPE_CHECKING:
     from muster.gh import GH
     from muster.state import Diff
 
-PROMPT_PREFIX = "Prompt: "
 MAX_ITEMS = 7
-MAX_PROPOSED_ISSUES = 5
 DETERMINISTIC_MAX_ITEMS = 10
 
 # Output caps for the agent's tools, in bytes of UTF-8.
@@ -130,32 +128,11 @@ class BriefItem:
 
 
 @dataclass
-class ProposedIssue:
-    repo: str
-    title: str  # starts with "Prompt: "
-    body: str  # a self-contained prompt for a coding agent
-    finding_ids: list[str]
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ProposedIssue:
-        return cls(
-            repo=str(data.get("repo", "")),
-            title=str(data.get("title", "")),
-            body=str(data.get("body", "")),
-            finding_ids=[str(i) for i in data.get("finding_ids", [])],
-        )
-
-
-@dataclass
 class Brief:
     mode: str  # "agent", "deterministic", or "carried" (see muster.gate)
     headline: str  # one sentence
     summary: str  # a short paragraph
     items: list[BriefItem]  # most important first; groups related findings across repos
-    proposed_issues: list[ProposedIssue]
     notes: list[str]  # caveats: fallbacks, unread collectors, budget hit
     model: str | None = None
     cost_usd: float | None = None
@@ -176,7 +153,6 @@ class Brief:
             "headline": self.headline,
             "summary": self.summary,
             "items": [item.to_dict() for item in self.items],
-            "proposed_issues": [issue.to_dict() for issue in self.proposed_issues],
             "notes": list(self.notes),
             "model": self.model,
             "cost_usd": self.cost_usd,
@@ -193,7 +169,6 @@ class Brief:
             headline=str(data.get("headline", "")),
             summary=str(data.get("summary", "")),
             items=[BriefItem.from_dict(i) for i in data.get("items", [])],
-            proposed_issues=[ProposedIssue.from_dict(i) for i in data.get("proposed_issues", [])],
             notes=[str(n) for n in data.get("notes", [])],
             model=data.get("model"),
             cost_usd=float(cost) if cost is not None else None,
@@ -548,7 +523,7 @@ def deterministic_brief(facts: Facts, diff: Diff) -> Brief:
     baseline = bool(getattr(diff, "baseline", False))
     no_model = (
         "Deterministic brief: no model was used, so items are ordered by severity and"
-        " breadth only, the advice is templated, and no issues are proposed."
+        " breadth only, and the advice is templated."
     )
     notes = [no_model]
     notes += _error_notes(facts)
@@ -650,7 +625,6 @@ def deterministic_brief(facts: Facts, diff: Diff) -> Brief:
         headline=headline,
         summary=" ".join(parts),
         items=items,
-        proposed_issues=[],
         notes=notes,
     )
 
@@ -1150,7 +1124,7 @@ _STRING_LIST = {"type": "array", "items": {"type": "string"}}
 BRIEF_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["headline", "summary", "items", "proposed_issues", "notes"],
+    "required": ["headline", "summary", "items", "notes"],
     "properties": {
         "headline": {
             "type": "string",
@@ -1179,21 +1153,6 @@ BRIEF_SCHEMA: dict[str, Any] = {
                         "description": "Why it matters here, in two to four plain sentences.",
                     },
                     "action": {"type": "string", "description": "The one next step."},
-                },
-            },
-        },
-        "proposed_issues": {
-            "type": "array",
-            "description": "Prompts for a coding agent. At most five; often none.",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["repo", "title", "body", "finding_ids"],
-                "properties": {
-                    "repo": {"type": "string", "description": "Repo name only, no owner."},
-                    "title": {"type": "string", "description": 'Starts with "Prompt: ".'},
-                    "body": {"type": "string"},
-                    "finding_ids": _STRING_LIST,
                 },
             },
         },
@@ -1250,11 +1209,8 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
 
     Raises TriageOutputError when the shape is wrong or a severity is out of
     range. Repairs what can be repaired safely and says so in notes: finding
-    ids that do not exist are dropped, items and issues left citing nothing
-    are dropped, issues for repos outside the fleet are dropped, issues for
-    a public repo that cite a private repo's findings are dropped, and issue
-    titles are forced to start with "Prompt: ". The headline, titles, and
-    notes are reduced to one line each.
+    ids that do not exist are dropped, and items left citing nothing
+    are dropped. The headline, titles, and notes are reduced to one line each.
 
     A citable id is a finding seen tonight, a known finding that could not
     be re-checked (`diff.unread`, which list_findings offers), or a group id
@@ -1272,11 +1228,6 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
     if diff is not None:
         known |= {finding.id for finding in diff.unread}
     groups = citable_groups(facts, diff)
-    repos = {repo.name for repo in facts.repos}
-    private = {repo.name for repo in facts.repos if repo.private}
-    repo_of = {finding.id: finding.repo for finding in facts.findings}
-    if diff is not None:
-        repo_of.update({finding.id: finding.repo for finding in diff.unread})
     repairs: list[str] = []
     dropped_ids: list[str] = []
 
@@ -1310,58 +1261,6 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         repairs.append(f"The agent returned {len(items)} items; kept the first {MAX_ITEMS + 3}.")
         items = items[: MAX_ITEMS + 3]
 
-    raw_issues = data.get("proposed_issues", [])
-    if not isinstance(raw_issues, list):
-        raise TriageOutputError("proposed_issues is not a list")
-    issues: list[ProposedIssue] = []
-    for index, raw in enumerate(raw_issues):
-        what = f"proposed_issues[{index}]"
-        if not isinstance(raw, dict):
-            raise TriageOutputError(f"{what} is not an object")
-        title = _text(raw.get("title"), f"{what}.title", 200, single_line=True)
-        repo = raw.get("repo")
-        if isinstance(repo, str) and "/" in repo:
-            owner, _, name = repo.partition("/")
-            repo = name if owner == facts.owner else repo
-        if not isinstance(repo, str) or repo not in repos:
-            repairs.append(
-                f"Dropped the proposed issue {title!r}: {str(repo)[:60]!r} is not a repo"
-                " in this fleet."
-            )
-            continue
-        ids, bad = _known_ids(raw.get("finding_ids"), known, f"{what}.finding_ids", groups)
-        dropped_ids += bad
-        if not ids:
-            repairs.append(f"Dropped the proposed issue {title!r}: it cited no known finding.")
-            continue
-        if repo not in private and any(repo_of.get(i) in private for i in ids):
-            # Text drafted from a private repo's findings must not be filed
-            # where anyone can read it, whatever the agent was told.
-            repairs.append(
-                f"Dropped the proposed issue {title!r}: it is for the public repo {repo} but"
-                " cites findings from a private repo."
-            )
-            continue
-        stem = title
-        while stem.lower().startswith("prompt:"):
-            stem = stem[len("prompt:") :].strip()
-        if not stem:
-            repairs.append(f"Dropped a proposed issue for {repo}: it had no title.")
-            continue
-        issues.append(
-            ProposedIssue(
-                repo=repo,
-                title=PROMPT_PREFIX + stem,
-                body=_text(raw.get("body"), f"{what}.body", 12_000),
-                finding_ids=ids,
-            )
-        )
-    if len(issues) > MAX_PROPOSED_ISSUES:
-        repairs.append(
-            f"The agent proposed {len(issues)} issues; kept the first {MAX_PROPOSED_ISSUES}."
-        )
-        issues = issues[:MAX_PROPOSED_ISSUES]
-
     raw_notes = data.get("notes", [])
     if not isinstance(raw_notes, list):
         raise TriageOutputError("notes is not a list")
@@ -1381,7 +1280,6 @@ def validate_agent_output(data: Any, facts: Facts, diff: Diff | None = None) -> 
         headline=_text(data.get("headline"), "headline", 400, single_line=True),
         summary=_text(data.get("summary"), "summary", 3000),
         items=items,
-        proposed_issues=issues,
         notes=notes,
     )
 
@@ -1462,28 +1360,9 @@ listing things again. Spend tool calls where they would change what you write: a
 a high severity claim, a finding that smells like a false positive. A handful of well-chosen \
 calls is typical. Then write the brief, with turns to spare.
 
-Proposed issues. The maintainer hands some work to a coding agent by filing an issue whose \
-text is the agent's entire briefing: the agent starts with that text, a checkout of that one \
-repo, and nothing else. Propose an issue only when the fix is a change to files in a single \
-repo and is worth an agent's time: pinning actions, adding a Dependabot configuration, \
-fixing a failing test, bumping a vulnerable dependency. Do not propose one for things only \
-a person can do (a repository setting, a merge decision, rotating a secret); those belong \
-in an item's action. At most five, and none is a fine answer. If the same fix applies to \
-many repos, propose it for the one or two where it matters most and say in the item that \
-the rest are the same job.
-
-Write each issue body as a self-contained prompt, in this order: the context (what is wrong \
-and why it matters, in two or three sentences, without assuming the reader has seen this \
-brief or knows what muster is), the exact files or workflows involved, what done looks \
-like, and how to verify it (the command to run or the check that must go green). Name real \
-paths you have seen with your tools rather than guessing at them. The repo field is the \
-repo name alone, without the owner. The title starts with "Prompt: " followed by a short \
-imperative phrase.
-
-These issues are filed under the maintainer's own name, so they should read as if that \
-person wrote them: plain sentences, the Oxford comma, and no en dashes or em dashes \
-anywhere (use a comma, a colon, or a plain hyphen). No @mentions. Do not paste text from \
-tool results into an issue beyond the paths, names, and short error lines the fix needs.
+Do not write work orders. muster turns the findings a pull request can fix into issues for a \
+coding agent on its own, so spend your words on what those cannot know: what matters most, \
+what you found when you looked, and what is not worth doing.
 
 Your final answer is the structured brief; its shape is enforced."""
 

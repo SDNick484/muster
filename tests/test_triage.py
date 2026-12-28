@@ -26,7 +26,6 @@ from muster.triage import (
     MCP_TOOL_NAMES,
     Brief,
     BriefItem,
-    ProposedIssue,
     TriageOutputError,
     TriageTools,
     deterministic_brief,
@@ -159,9 +158,6 @@ def test_brief_round_trips_through_json():
         headline="One thing is on fire.",
         summary="A short paragraph.",
         items=[BriefItem("CI red", "high", ["ci:widget:red:ci.yml"], "Why.", "Fix it.")],
-        proposed_issues=[
-            ProposedIssue("widget", "Prompt: Fix CI", "Body\nwith lines", ["ci:widget:red:ci.yml"])
-        ],
         notes=["a caveat"],
         model="some-model",
         cost_usd=0.1234,
@@ -176,7 +172,7 @@ def test_brief_round_trips_through_json():
 
 def test_brief_from_dict_tolerates_missing_optional_fields():
     brief = Brief.from_dict({"mode": "deterministic", "headline": "h", "summary": "s"})
-    assert brief.items == [] and brief.proposed_issues == [] and brief.notes == []
+    assert brief.items == [] and brief.notes == []
     assert brief.cost_usd is None and brief.turns == 0
 
 
@@ -187,7 +183,6 @@ def test_deterministic_brief_groups_orders_and_notes():
     facts, diff = fleet()
     brief = deterministic_brief(facts, diff)
     assert brief.mode == "deterministic"
-    assert brief.proposed_issues == []
     assert brief.cost_usd is None
 
     severities = [item.severity for item in brief.items]
@@ -215,7 +210,7 @@ def test_deterministic_brief_groups_orders_and_notes():
     assert "Open since 2026-02-20" in pins.analysis
 
     notes = "\n".join(brief.notes)
-    assert "no model was used" in notes and "no issues are proposed" in notes
+    assert "no model was used" in notes
     assert "deps collector did not run to completion" in notes
     assert "settings collector could not read gadget" in notes
     assert "1 known finding could not be re-checked" in notes
@@ -388,7 +383,6 @@ def test_validate_expands_a_cited_group_id_and_accepts_unread_ids():
     unread = finding("deps", "widget", "dependabot-config", "low", "No Dependabot config")
     diff.unread = [unread]
     data = good_output()
-    data["proposed_issues"] = []
     data["items"][0]["finding_ids"] = ["vulns:widget:PyPI/pillow/*", "ci:widget:red:ci.yml"]
     data["items"].append(
         {
@@ -687,16 +681,16 @@ def good_output() -> dict[str, Any]:
                 "action": "Fix the test.",
             }
         ],
-        "proposed_issues": [
-            {
-                "repo": "widget",
-                "title": "Prompt: Fix the failing test",
-                "body": "Context. Files. Done. Verify.",
-                "finding_ids": ["ci:widget:red:ci.yml"],
-            }
-        ],
         "notes": ["Could not read the log."],
     }
+
+
+def test_the_agent_is_neither_asked_for_issues_nor_able_to_return_them():
+    assert "proposed_issues" not in json.dumps(triage.BRIEF_SCHEMA)
+    assert triage.BRIEF_SCHEMA["additionalProperties"] is False
+    # A brief stored by 0.1.0 still loads.
+    old = {"mode": "agent", "headline": "h", "summary": "s", "proposed_issues": [{"repo": "widget"}]}
+    assert Brief.from_dict(old).headline == "h"
 
 
 def test_validate_accepts_good_output_and_json_text():
@@ -704,7 +698,6 @@ def test_validate_accepts_good_output_and_json_text():
     brief = validate_agent_output(good_output(), facts)
     assert brief.mode == "agent"
     assert brief.items[0].finding_ids == ["ci:widget:red:ci.yml"]
-    assert brief.proposed_issues[0].title == "Prompt: Fix the failing test"
     assert brief.notes == ["Could not read the log."]
     assert validate_agent_output(json.dumps(good_output()), facts) == brief
 
@@ -731,65 +724,6 @@ def test_validate_drops_unknown_finding_ids_with_a_note():
     assert "Dropped the agent's item 'Made up'" in notes
 
 
-def test_validate_drops_issue_for_repo_outside_the_fleet():
-    facts, _ = fleet()
-    data = good_output()
-    data["proposed_issues"].append(
-        {
-            "repo": "not-in-fleet",
-            "title": "Prompt: Do something elsewhere",
-            "body": "b",
-            "finding_ids": ["ci:widget:red:ci.yml"],
-        }
-    )
-    data["proposed_issues"].append(
-        {"repo": "../widget", "title": "Prompt: Sneaky", "body": "b", "finding_ids": []}
-    )
-    brief = validate_agent_output(data, facts)
-    assert [issue.repo for issue in brief.proposed_issues] == ["widget"]
-    notes = "\n".join(brief.notes)
-    assert "'not-in-fleet' is not a repo in this fleet" in notes
-    assert "'../widget' is not a repo in this fleet" in notes
-
-
-def test_validate_forces_the_prompt_prefix_and_strips_the_owner():
-    facts, _ = fleet()
-    data = good_output()
-    data["proposed_issues"] = [
-        {"repo": "octo/widget", "title": "Fix it", "body": "b", "finding_ids": ["ci:widget:red:ci.yml"]},
-        {
-            "repo": "gadget",
-            "title": "prompt:   PROMPT: Pin actions",
-            "body": "b",
-            "finding_ids": ["actions:gadget:unpinned-actions"],
-        },
-        {"repo": "widget", "title": "No ids", "body": "b", "finding_ids": ["bogus"]},
-    ]
-    brief = validate_agent_output(data, facts)
-    assert [(i.repo, i.title) for i in brief.proposed_issues] == [
-        ("widget", "Prompt: Fix it"),
-        ("gadget", "Prompt: Pin actions"),
-    ]
-    assert any("'No ids'" in note and "cited no known finding" in note for note in brief.notes)
-
-
-def test_validate_caps_proposed_issues():
-    facts, _ = fleet()
-    data = good_output()
-    data["proposed_issues"] = [
-        {
-            "repo": "widget",
-            "title": f"Prompt: Thing {n}",
-            "body": "b",
-            "finding_ids": ["ci:widget:red:ci.yml"],
-        }
-        for n in range(8)
-    ]
-    brief = validate_agent_output(data, facts)
-    assert len(brief.proposed_issues) == triage.MAX_PROPOSED_ISSUES
-    assert any("proposed 8 issues" in note for note in brief.notes)
-
-
 @pytest.mark.parametrize("severity", ["catastrophic", "HIGH", "", None, 3])
 def test_validate_rejects_out_of_range_severity(severity):
     facts, _ = fleet()
@@ -810,7 +744,6 @@ def test_validate_rejects_out_of_range_severity(severity):
         lambda d: d.update(items=["text"]),
         lambda d: d["items"][0].update(finding_ids="ci:widget:red:ci.yml"),
         lambda d: d["items"][0].pop("action"),
-        lambda d: d.update(proposed_issues={}),
         lambda d: d.update(notes="one"),
     ],
 )
@@ -852,7 +785,7 @@ def test_prompts_carry_the_essentials_and_no_fancy_dashes():
     assert "[BEGIN UNTRUSTED DATA abc123]" in message
 
     system = triage.SYSTEM_PROMPT
-    for phrase in ("untrusted", "Prompt: ", "Oxford comma", "get_run_log_tail", "seven items"):
+    for phrase in ("untrusted", "get_run_log_tail", "seven items", "Do not write work orders"):
         assert phrase.lower() in system.lower(), phrase
     for text in (system, message):
         assert not any(0x2010 <= ord(ch) <= 0x2015 for ch in text)

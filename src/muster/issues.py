@@ -1,6 +1,6 @@
 """Filing proposed issues: the only code in muster that writes to GitHub.
 
-plan_issues is read-only. It turns a brief's proposed issues into exactly
+plan_issues is read-only. It turns drafted prompts (muster.prompts) into exactly
 what would be created (sanitized title, sanitized body ending in a hidden
 marker) and looks for an open issue that already carries the marker or the
 same title.
@@ -11,8 +11,8 @@ argument passed as its own argv entry (no shell). It never runs unattended
 in v1: a person reads the dry run first, and the CLI only passes yes=True
 for the plan whose digest that person gives back (see plan_digest).
 
-The text being filed was drafted by a model that read untrusted repository
-content, and it is filed under a person's name. The sanitizer is there so
+The text being filed carries names and versions that came from repositories
+and advisories, and it is filed under a person's name. The sanitizer is there so
 the result cannot ping anyone, cannot fetch or link anything outside a
 short allowlist, cannot leave a reference on a stranger's issue, cannot
 hide text from the person reading the rendered issue, and reads like that
@@ -37,13 +37,14 @@ from muster.text import ZWSP, issue_link_allowed, log_line, neutralize_at
 if TYPE_CHECKING:
     from muster.gh import GH
     from muster.models import Repo
-    from muster.triage import Brief
+    from muster.prompts import ProposedIssue
 
 PROMPT_PREFIX = "Prompt: "
 TITLE_LIMIT = 200
 BODY_LIMIT = 20_000
 CREATE_TIMEOUT_S = 60.0
 DIGEST_CHARS = 16
+ISSUES_OFF = "issues are turned off in this repo"
 # Rounds of removal before the neutralizers run. Each round can expose
 # something the last one built (`<<b>img>` leaves `<img>`); text nested
 # deeper than this is still neutralized, just not tidied.
@@ -104,7 +105,7 @@ class PlannedIssue:
     repo: str
     title: str
     body: str  # ends with the marker line
-    marker: str  # <!-- muster:<sha1 of sorted finding ids, first 12> -->
+    marker: str  # <!-- muster:<sha1 of the draft's key, first 12> -->
     existing_url: str | None  # set when an open issue already carries the marker or the title
     visibility: str = "unknown"  # of the target repo: "public", "private", or "unknown"
     blocked: str | None = None  # why this issue will not be filed, when it will not
@@ -114,11 +115,10 @@ class PlannedIssue:
         return not self.existing_url and not self.blocked
 
 
-def marker_for(finding_ids: Iterable[str]) -> str:
-    """The hidden dedupe marker: stable for the same set of findings in any
-    order, so the same proposal on a later night finds the earlier issue."""
-    joined = "\n".join(sorted(set(finding_ids)))
-    digest = hashlib.sha1(joined.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+def marker_for(key: str) -> str:
+    """The hidden dedupe marker. It comes from the piece of work, not from the
+    findings behind it, so one more advisory does not open a second issue."""
+    digest = hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
     return f"<!-- muster:{digest} -->"
 
 
@@ -238,10 +238,10 @@ def _neutralize_mentions(text: str) -> str:
 
 
 def sanitize(text: str, owner: str | None = None) -> str:
-    """Make model-drafted text safe to file under a person's name.
+    """Make drafted text safe to file under a person's name.
 
-    The model read untrusted repository content, so its draft is treated as
-    hostile. This does not parse Markdown. It removes what must not be
+    Parts of a draft come from repositories and advisories, so all of it is
+    treated as hostile. This does not parse Markdown. It removes what must not be
     there, then breaks, everywhere, every character sequence GitHub could
     act on, with a zero-width space that a reader does not see:
 
@@ -317,24 +317,24 @@ def private_names_in(text: str, private: Iterable[str]) -> list[str]:
 
 
 def plan_issues(
-    brief: Brief,
+    proposals: Iterable[ProposedIssue],
     gh: GH,
     repos: Iterable[Repo] | None = None,
     *,
     allow_private_mentions: bool = False,
 ) -> list[PlannedIssue]:
-    """What filing this brief's proposals would create. Reads only.
+    """What filing these drafts would create. Reads only.
 
     `repos` is the fleet as last recorded (facts.json). It says which
     targets are public and which names are private. An issue for a repo
     that is not known to be private is blocked when its title or body names
     a private repo of the fleet as a whole word, and every issue is blocked
-    when the fleet is not known at all: an agent steered by text in a
-    public repo can read the private ones, and this is the last check
-    before its draft becomes public. `allow_private_mentions` lifts the
-    block; the visibility is still recorded.
+    when the fleet is not known at all. This is the last check before a
+    draft becomes public. `allow_private_mentions` lifts the block; the
+    visibility is still recorded. A repo with issues turned off blocks its
+    own drafts and no others.
 
-    Raises GHError for an unsafe repo name, or when a repo's open issues
+    Otherwise raises GHError for an unsafe repo name, or when open issues
     cannot be listed: without that list there is no way to know whether the
     issue already exists, and a duplicate under someone's name is worse
     than no issue.
@@ -345,15 +345,22 @@ def plan_issues(
     planned: list[PlannedIssue] = []
     cache: dict[str, list[dict[str, Any]]] = {}
     seen: set[tuple[str, str]] = set()
-    for proposal in brief.proposed_issues:
+    closed: set[str] = set()  # repos with issues turned off
+    for proposal in proposals:
         repo = check_segment(proposal.repo, "repo")
-        marker = marker_for(proposal.finding_ids)
+        marker = marker_for(proposal.key)
         title = sanitize_title(proposal.title, owner)
         if title == PROMPT_PREFIX.strip() or (repo, marker) in seen:
-            continue  # nothing to say, or the same proposal twice in one brief
+            continue  # nothing to say, or the same work twice
         seen.add((repo, marker))
         if repo not in cache:
-            cache[repo] = _open_issues(gh, repo)
+            try:
+                cache[repo] = _open_issues(gh, repo)
+            except GHError as exc:
+                if exc.status != 410:
+                    raise
+                cache[repo] = []
+                closed.add(repo)
         existing_url = None
         for issue in cache[repo]:
             same_marker = marker in str(issue.get("body") or "")
@@ -368,7 +375,9 @@ def plan_issues(
         else:
             visibility = "private" if known[repo].private else "public"
         blocked = None
-        if not allow_private_mentions and visibility != "private":
+        if repo in closed:
+            blocked = ISSUES_OFF
+        elif not allow_private_mentions and visibility != "private":
             named = private_names_in(f"{title}\n{body}", private)
             if known is None:
                 blocked = "the fleet is not known (no facts.json), so nothing says which repos are private"
@@ -473,8 +482,13 @@ def file_issues(
         if issue.blocked:
             for error in (False, True):
                 _say(
-                    f"BLOCKED, NOT FILED: {target}: {issue.blocked}. Read the draft below; if"
-                    " it is fine to publish, pass --allow-private-mentions.",
+                    f"BLOCKED, NOT FILED: {target}: {issue.blocked}."
+                    + (
+                        ""
+                        if issue.blocked == ISSUES_OFF
+                        else " Read the draft below; if it is fine to publish, pass"
+                        " --allow-private-mentions."
+                    ),
                     error=error,
                 )
             _show_body(issue.body)

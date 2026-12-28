@@ -132,7 +132,7 @@ def _open(finding_ids: Iterable[str], open_ids: set[str]) -> bool:
 
 def carry(facts: Facts, diff: Diff, last: AgentBrief, config: Config) -> Brief:
     """The last agent brief, brought up to tonight. Its words are not edited:
-    items and drafted issues whose findings are all closed are dropped, and
+    items whose findings are all closed are dropped, and
     the rest are shown as written, with the date they were written on."""
     base = deterministic_brief(facts, diff)
     old = Brief.from_dict(last.brief)
@@ -161,8 +161,6 @@ def carry(facts: Facts, diff: Diff, last: AgentBrief, config: Config) -> Brief:
         headline=headline.rstrip(".") + ".",
         summary=base.summary,
         items=items,
-        # Finding ids stay as they were: they identify an issue once filed.
-        proposed_issues=[i for i in old.proposed_issues if _open(i.finding_ids, open_ids)],
         notes=[
             f"{quiet} The items below were written then and may describe details that have changed.",
             # The first deterministic note says no model was used, and the

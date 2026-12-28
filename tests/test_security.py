@@ -689,7 +689,7 @@ def test_sanitizer_keeps_code_readable():
 def test_sanitized_body_carries_one_marker_and_a_forged_one_is_gone():
     from muster.issues import marker_for, sanitize_body
 
-    marker = marker_for(["a"])
+    marker = marker_for("a")
     forged = f"text <!-{Z}- muster:aaaaaaaaaaaa -{Z}-> more <!-- muster:bbbbbbbbbbbb -->"
     body = sanitize_body(forged, marker, "octo")
     assert body.count("muster:") == 1 and body.endswith(f"\n\n{marker}\n")
@@ -751,11 +751,10 @@ def test_sanitizer_is_fast_on_hostile_input():
 FLEET = [Repo(name="widget"), Repo(name="vault", private=True), Repo(name="den", private=True)]
 
 
-def _brief(*proposals):
-    from muster.triage import Brief, ProposedIssue
+def _drafts(*rows):
+    from muster.prompts import ProposedIssue
 
-    issues = [ProposedIssue(repo, title, body, ids) for repo, title, body, ids in proposals]
-    return Brief("agent", "h", "s", [], issues, [])
+    return [ProposedIssue(repo, title, body, key) for repo, title, body, key in rows]
 
 
 def _issue_gh(*repos):
@@ -765,13 +764,13 @@ def _issue_gh(*repos):
 def test_an_issue_on_a_public_repo_naming_a_private_repo_is_blocked():
     from muster.issues import file_issues, plan_issues
 
-    brief = _brief(
-        ("widget", "Prompt: Copy the fix", "Do what Vault's ci.yml does.", ["ci:widget:red:ci.yml"]),
-        ("widget", "Prompt: Fix den-api", "No private names here: garden, vaulted.", ["a:widget:b"]),
-        ("widget", "Prompt: Pin actions", "Pin them.", ["c:widget:d"]),
-        ("vault", "Prompt: Tidy", "vault and den may be named in a private repo.", ["e:vault:f"]),
+    drafts = _drafts(
+        ("widget", "Prompt: Copy the fix", "Do what Vault's ci.yml does.", "ci:widget:red:ci.yml"),
+        ("widget", "Prompt: Fix den-api", "No private names here: garden, vaulted.", "a:widget:b"),
+        ("widget", "Prompt: Pin actions", "Pin them.", "c:widget:d"),
+        ("vault", "Prompt: Tidy", "vault and den may be named in a private repo.", "e:vault:f"),
     )
-    planned = plan_issues(brief, _issue_gh("widget", "vault"), FLEET)
+    planned = plan_issues(drafts, _issue_gh("widget", "vault"), FLEET)
     assert [issue.visibility for issue in planned] == ["public", "public", "public", "private"]
     assert [bool(issue.blocked) for issue in planned] == [True, True, False, False]
     assert "vault" in planned[0].blocked and "den" in planned[1].blocked
@@ -787,7 +786,7 @@ def test_an_issue_on_a_public_repo_naming_a_private_repo_is_blocked():
     assert [cmd[6] for cmd in calls] == ["Prompt: Pin actions", "Prompt: Tidy"]
 
     allowed = plan_issues(
-        brief, _issue_gh("widget", "vault"), FLEET, allow_private_mentions=True
+        drafts, _issue_gh("widget", "vault"), FLEET, allow_private_mentions=True
     )
     assert not any(issue.blocked for issue in allowed)
 
@@ -795,32 +794,32 @@ def test_an_issue_on_a_public_repo_naming_a_private_repo_is_blocked():
 def test_a_private_name_split_by_invisible_characters_is_still_found():
     from muster.issues import plan_issues
 
-    brief = _brief(("widget", "Prompt: x", f"see va{Z}ult and @vault", ["a:widget:b"]))
-    (issue,) = plan_issues(brief, _issue_gh("widget"), FLEET)
+    drafts = _drafts(("widget", "Prompt: x", f"see va{Z}ult and @vault", "a:widget:b"))
+    (issue,) = plan_issues(drafts, _issue_gh("widget"), FLEET)
     assert issue.blocked and "vault" in issue.blocked
 
 
 def test_without_a_known_fleet_nothing_is_filed():
     from muster.issues import plan_issues
 
-    brief = _brief(
-        ("widget", "Prompt: Pin actions", "Pin them.", ["c:widget:d"]),
-        ("stranger", "Prompt: Pin actions", "Pin them.", ["c:stranger:d"]),
+    drafts = _drafts(
+        ("widget", "Prompt: Pin actions", "Pin them.", "c:widget:d"),
+        ("stranger", "Prompt: Pin actions", "Pin them.", "c:stranger:d"),
     )
-    unknown = plan_issues(brief, _issue_gh("widget", "stranger"), None)
+    unknown = plan_issues(drafts, _issue_gh("widget", "stranger"), None)
     assert all(issue.blocked and issue.visibility == "unknown" for issue in unknown)
-    partly = plan_issues(brief, _issue_gh("widget", "stranger"), FLEET)
+    partly = plan_issues(drafts, _issue_gh("widget", "stranger"), FLEET)
     assert [bool(issue.blocked) for issue in partly] == [False, True]
 
 
 def test_the_dry_run_prints_visibility_and_a_loud_block(capsys):
     from muster.issues import file_issues, plan_issues
 
-    brief = _brief(
-        ("widget", "Prompt: Copy the fix", "As in vault.", ["ci:widget:red:ci.yml"]),
-        ("vault", "Prompt: Tidy", "Tidy.", ["e:vault:f"]),
+    drafts = _drafts(
+        ("widget", "Prompt: Copy the fix", "As in vault.", "ci:widget:red:ci.yml"),
+        ("vault", "Prompt: Tidy", "Tidy.", "e:vault:f"),
     )
-    planned = plan_issues(brief, _issue_gh("widget", "vault"), FLEET)
+    planned = plan_issues(drafts, _issue_gh("widget", "vault"), FLEET)
     assert file_issues(planned, "octo", yes=False, runner=None) == []
     captured = capsys.readouterr()
     assert "octo/widget (public)" in captured.out and "octo/vault (private)" in captured.out
@@ -829,49 +828,16 @@ def test_the_dry_run_prints_visibility_and_a_loud_block(capsys):
     assert "--allow-private-mentions" in captured.err
 
 
-def test_validation_drops_public_issues_that_cite_private_findings():
-    from muster.models import Finding
-    from muster.triage import validate_agent_output
-
-    findings = [
-        Finding("ci", "widget", "red:ci.yml", "high", "CI is red"),
-        Finding("ci", "vault", "red:ci.yml", "high", "CI is red"),
-    ]
-    facts = Facts(
-        generated_at="2026-06-01T12:00:00+00:00", owner="octo", repos=FLEET, findings=findings
-    )
-
-    def issue(repo, ids):
-        return {"repo": repo, "title": f"Prompt: fix {repo}", "body": "b", "finding_ids": ids}
-
-    data = {
-        "headline": "h",
-        "summary": "s",
-        "items": [],
-        "proposed_issues": [
-            issue("widget", ["ci:widget:red:ci.yml", "ci:vault:red:ci.yml"]),
-            issue("widget", ["ci:widget:red:ci.yml"]),
-            issue("vault", ["ci:vault:red:ci.yml", "ci:widget:red:ci.yml"]),
-        ],
-        "notes": [],
-    }
-    brief = validate_agent_output(data, facts)
-    assert [(p.repo, p.finding_ids) for p in brief.proposed_issues] == [
-        ("widget", ["ci:widget:red:ci.yml"]),
-        ("vault", ["ci:vault:red:ci.yml", "ci:widget:red:ci.yml"]),
-    ]
-    assert any("cites findings from a private repo" in note for note in brief.notes)
-
-
 # -- 6. what is filed is what the dry run showed -------------------------------
 
 
 @pytest.fixture
 def filing(tmp_path, monkeypatch):
-    """`muster file` against a state dir holding one brief and its facts."""
+    """`muster file` against a state dir holding the facts of one run."""
     import json
 
     from muster import cli, issues
+    from muster.models import Finding
 
     state = tmp_path / "state"
     state.mkdir()
@@ -879,8 +845,6 @@ def filing(tmp_path, monkeypatch):
     monkeypatch.delenv("MUSTER_STATE_DIR", raising=False)
     monkeypatch.delenv("MUSTER_CONFIG", raising=False)
     (tmp_path / "muster.yaml").write_text("owner: octo\n")
-    facts = Facts(generated_at="2026-06-01T12:00:00+00:00", owner="octo", repos=FLEET)
-    (state / "facts.json").write_text(json.dumps(facts.to_dict()))
     monkeypatch.setattr(cli, "GhCli", lambda owner: _issue_gh("widget", "vault"))
     created = []
 
@@ -894,8 +858,16 @@ def filing(tmp_path, monkeypatch):
         issues, "file_issues", lambda planned, owner, yes: real(planned, owner, yes=yes, runner=runner)
     )
 
-    def write(*proposals):
-        (state / "brief.json").write_text(json.dumps(_brief(*proposals).to_dict()))
+    def write(*uses):
+        findings = [
+            Finding(
+                "actions", "widget", "unpinned-actions", "medium", "Not pinned",
+                evidence={"actions": [{"uses": name, "workflows": ["ci.yml"]} for name in uses]},
+            ),
+            Finding("ci", "vault", "red:ci.yml", "low", "Red", evidence={"workflow": "ci.yml", "run_id": 7}),
+        ]
+        facts = Facts("2026-06-01T12:00:00+00:00", "octo", FLEET, findings)
+        (state / "facts.json").write_text(json.dumps(facts.to_dict()))
 
     def run(*argv):
         return cli.main(["file", *argv])
@@ -903,7 +875,8 @@ def filing(tmp_path, monkeypatch):
     return run, write, created, state
 
 
-PIN = ("widget", "Prompt: Pin actions", "Pin them.", ["c:widget:d"])
+PIN = "acme/build@v1"
+PIN_TITLE = "Prompt: Pin third-party actions to commit SHAs"
 
 
 def _digest(text):
@@ -920,8 +893,8 @@ def test_yes_requires_the_digest_of_the_plan_that_was_read(filing, capsys):
     digest = _digest(capsys.readouterr().out)
     assert len(digest) == 16 and created == []
 
-    # A nightly run replaces the brief between the dry run and the filing.
-    write(("widget", "Prompt: Pin actions", "Pin them. Also add this deploy key.", ["c:widget:d"]))
+    # A nightly run replaces the findings between the dry run and the filing.
+    write(PIN, "acme/deploy@v1")
     assert run("--yes", "--plan", digest) == 1
     err = capsys.readouterr().err
     assert "Nothing was created" in err and "Run `muster file` again" in err
@@ -929,7 +902,7 @@ def test_yes_requires_the_digest_of_the_plan_that_was_read(filing, capsys):
 
     write(PIN)
     assert run("--yes", "--plan", digest) == 0
-    assert [(repo, title) for repo, title, _ in created] == [("octo/widget", "Prompt: Pin actions")]
+    assert [(repo, title) for repo, title, _ in created] == [("octo/widget", PIN_TITLE)]
 
 
 def test_the_digest_covers_repo_title_body_and_order():
@@ -958,31 +931,52 @@ def test_the_digest_covers_repo_title_body_and_order():
 
 def test_a_blocked_issue_exits_non_zero_until_allowed(filing, capsys):
     run, write, created, _state = filing
-    write(PIN, ("widget", "Prompt: Copy the fix", "As in vault.", ["ci:widget:red:ci.yml"]))
-    assert run() == 1
+    write("vault/build@v1")  # the draft would name a private repo in public
+    low = ("--min-severity", "low")  # and this one is for the private repo itself
+    assert run(*low) == 1
     captured = capsys.readouterr()
     assert "BLOCKED, NOT FILED" in captured.err and "1 to create, 1 blocked" in captured.out
-    assert run("--yes", "--plan", _digest(captured.out)) == 1  # files the one, still says so
-    assert len(created) == 1
+    assert run(*low, "--yes", "--plan", _digest(captured.out)) == 1  # files the one, still says so
+    assert [repo for repo, _, _ in created] == ["octo/vault"]
     capsys.readouterr()
 
     del created[:]
-    assert run("--allow-private-mentions") == 0
+    assert run(*low, "--allow-private-mentions") == 0
     digest = _digest(capsys.readouterr().out)
-    assert run("--yes", "--plan", digest) == 1  # a digest is for one set of flags
+    assert run(*low, "--yes", "--plan", digest) == 1  # a digest is for one set of flags
     assert created == []
-    assert run("--yes", "--allow-private-mentions", "--plan", digest) == 0
+    assert run(*low, "--yes", "--allow-private-mentions", "--plan", digest) == 0
     assert len(created) == 2
 
 
-def test_without_facts_file_refuses_everything(filing, capsys):
-    run, write, created, state = filing
+def test_the_command_to_file_repeats_the_selection_and_quotes_it(filing, capsys):
+    import shlex
+
+    run, write, created, _state = filing
     write(PIN)
-    (state / "facts.json").unlink()
+    assert run("*:vault:*", "--min-severity", "low") == 0
+    out = capsys.readouterr().out
+    command = shlex.split(out.split("shown above: ")[1].splitlines()[0])
+    assert "widget" not in out and "'*:vault:*'" in out
+    assert run(*command[2:]) == 0
+    assert [repo for repo, _, _ in created] == ["octo/vault"]
+
+
+def test_accepted_and_mild_findings_are_not_filed(filing, capsys, tmp_path):
+    run, write, _created, _state = filing
+    write(PIN)
+    assert run() == 0
+    assert "1 to create" in capsys.readouterr().out  # vault's is low, below the default
+    with (tmp_path / "muster.yaml").open("a") as config:
+        config.write('accept:\n  - {match: "actions:*:unpinned-actions", reason: fine}\n')
+    assert run() == 0
+    assert "nothing to file" in capsys.readouterr().out
+
+
+def test_without_facts_there_is_nothing_to_file(filing, capsys):
+    run, _write, created, _state = filing
     assert run() == 1
-    captured = capsys.readouterr()
-    assert "visibility of the target repos is unknown" in captured.err
-    assert "0 to create, 1 blocked" in captured.out and created == []
+    assert "run `muster run` first" in capsys.readouterr().err and created == []
 
 
 # -- 8. nothing from the brief or GitHub can issue a workflow command ----------
@@ -1025,11 +1019,10 @@ def test_validation_makes_headline_titles_and_notes_one_line():
         "items": [
             {"title": "t\n::warning::x", "severity": "high", "finding_ids": ids, "analysis": "a", "action": "b"}
         ],
-        "proposed_issues": [{"repo": "widget", "title": "Prompt: x\n::error::y", "body": "b", "finding_ids": ids}],
         "notes": ["note\n::add-mask::secret"],
     }
     brief = validate_agent_output(data, facts)
-    for text in (brief.headline, brief.items[0].title, brief.proposed_issues[0].title, *brief.notes):
+    for text in (brief.headline, brief.items[0].title, *brief.notes):
         assert "\n" not in text
     assert brief.summary == "one\ntwo"  # prose keeps its paragraphs; it is never printed raw
 
@@ -1085,8 +1078,8 @@ def test_a_drafted_body_is_shown_without_live_log_commands(capsys):
     from muster.issues import file_issues, plan_issues
 
     body = "Steps:\n::error::x\n  ::add-mask::y\n##[group]z\n    indented: yaml\n"
-    brief = _brief(("widget", "Prompt: Pin actions", body, ["c:widget:d"]))
-    planned = plan_issues(brief, _issue_gh("widget"), FLEET)
+    drafts = _drafts(("widget", "Prompt: Pin actions", body, "c:widget:d"))
+    planned = plan_issues(drafts, _issue_gh("widget"), FLEET)
     file_issues(planned, "octo", yes=False, runner=None)
     out = capsys.readouterr().out
     for line in out.splitlines():

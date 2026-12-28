@@ -14,7 +14,7 @@ collect   read-only collectors -> facts                 no model, no writes
 record    facts -> SQLite -> new / still open / resolved / could not check
 triage    a budget-capped agent with six read-only tools writes the brief
 report    Markdown and one self-contained HTML file
-file      drafted "Prompt: ..." issues -> GitHub        only when you say --yes
+file      findings -> "Prompt: ..." issues on GitHub    from templates, only when you say --yes
 ```
 
 ## What it checks
@@ -51,7 +51,7 @@ muster run --agent         # same, with the agent even if nothing is new
 muster run --only vulns --repo widget    # a partial look; see below
 muster collect             # facts only, to state/collect/facts.json
 muster report              # re-render the last full run
-muster file                # show the issues the agent drafted, and a digest of that plan
+muster file                # show the prompt issues the findings call for, and a digest
 muster file --yes --plan DIGEST    # create exactly what that dry run showed
 muster list 'vulns:*'      # finding ids of the last full run, for accept rules
 muster spend               # what the agent has cost this month
@@ -99,6 +99,37 @@ They are still recorded, so their age is right if they return. The brief also
 says when a snooze has ended and when a rule no longer matches anything. A
 critical finding always shows unless its rule says `up_to: critical`.
 
+### Filing prompt issues
+
+`muster file` turns the findings of the last full run into issues titled
+`Prompt: ...`, each one a complete briefing for a coding agent. They come from
+templates, so they cost nothing and read the same every time.
+
+There is one issue per repo and kind of fix, and only for what a pull request
+can fix:
+
+| Prompt | From |
+|---|---|
+| Upgrade the packages that have a fixed version | `vulns` |
+| Get a red workflow green, after ruling out a transient failure | `ci` |
+| Pin third-party actions to commit SHAs | `actions` |
+| Give every workflow a `permissions:` block (low) | `actions` |
+| Add, extend, or repair the Dependabot config (low) | `deps` |
+
+```sh
+muster file                                # medium and worse
+muster file 'vulns:*'                      # only findings whose id matches
+muster file '*:widget:*' --min-severity low
+```
+
+Accepted findings are left out. An issue that is already open is not filed
+again, even when more advisories have turned up since. The brief lists what is
+ready under "Ready to file".
+
+A workflow that attackers could exploit (script injection, or a checkout of a
+pull request's head) gets no issue: on a public repo that would announce the
+hole before it is closed. It stays in the brief.
+
 ### Sharing the GitHub allowance
 
 A full run over a few dozen repos is several hundred GitHub requests, and
@@ -120,7 +151,7 @@ spaced. The reserve applies in every case, including the agent's tools.
 | Code | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | The command could not do what was asked: nothing to render or file yet, `report` found a `facts.json` that is not the latest recorded run, `file` blocked a drafted issue because it names a private repo, `file --yes` was given no `--plan` digest or one that no longer matches, `file --yes` could not create every issue, or the brief could not be rendered (`brief.json` is written; `muster report` renders it). |
+| 1 | The command could not do what was asked: nothing to render or file yet, `report` found a `facts.json` that is not the latest recorded run, `file` blocked an issue because it names a private repo or its repo has issues turned off, `file --yes` was given no `--plan` digest or one that no longer matches, `file --yes` could not create every issue, or the brief could not be rendered (`brief.json` is written; `muster report` renders it). |
 | 2 | The run could not start or be recorded, and nothing was: bad config, the repo list could not be read (timeout, server error, rate limit), `--repo` or `include` names a repo that is not in the fleet, the state database is locked by another run, or the clock went backwards. |
 | 3 | `muster run` wrote the brief, but it is incomplete: a collector failed for the whole fleet, or nothing could be read at all. Treat the brief as unknown, not as clean. |
 
@@ -133,8 +164,8 @@ brief, and `muster report` rebuilds the missing one.
 The triage stage is a [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview)
 session. Its job is to turn a couple of hundred raw findings into about seven
 items: group the same problem across repos, read the files and CI output
-behind a finding before explaining it, say what can wait, and draft
-self-contained `Prompt: ...` issues for the things worth a coding agent's time.
+behind a finding before explaining it, and say what can wait. It does not write
+the `Prompt: ...` issues; templates do.
 
 It authenticates with `ANTHROPIC_API_KEY` if one is set, otherwise with a
 logged-in Claude Code CLI. The first full run, over 45 repos, cost $0.35 on
@@ -172,13 +203,14 @@ whoever wrote them is trying to steer the agent.
   Claude Code settings, skills, or MCP servers loaded. That is configured
   through the Agent SDK and relies on the SDK enforcing it. A successful
   prompt injection can make the brief wrong, and can make the agent read any
-  file in the fleet, private repos included, and repeat it in the brief or in
-  a drafted issue. It cannot make anything happen. The brief always shows the
+  file in the fleet, private repos included, and repeat it in the brief. It
+  cannot reach an issue, and it cannot make anything happen. The brief always shows the
   raw finding list beside the agent's analysis.
 - Filing issues is a separate command, and the only one that writes.
   `muster file` prints what it would create and a digest; `muster file --yes
-  --plan DIGEST` creates that plan and refuses if it has changed. Drafted text
-  is sanitized so that, as far as GitHub's renderer behaves as expected, it
+  --plan DIGEST` creates that plan and refuses if it has changed. The text comes
+  from templates that take only names, versions, paths, and ids from GitHub and
+  OSV, never prose. It is then sanitized so that, as far as GitHub's renderer behaves as expected, it
   cannot mention anyone, load an image, link outside your own repos and a
   short allowlist, leave a reference on someone else's issue, or hide text in
   a comment or a collapsed block. An issue for a public repo that names one

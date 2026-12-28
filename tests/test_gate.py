@@ -12,7 +12,7 @@ from muster import gate
 from muster.config import Config, ConfigError, load_config
 from muster.models import CollectorError, Facts, Finding, Repo
 from muster.state import State
-from muster.triage import Brief, BriefItem, ProposedIssue
+from muster.triage import Brief, BriefItem
 
 START = datetime(2026, 6, 1, 11, 17, tzinfo=UTC)
 
@@ -38,10 +38,6 @@ def agent_brief(*findings, notes=()):
         headline="Fix it.",
         summary="Words.",
         items=[BriefItem(f"Item {f.id}", f.severity, [f.id], "why", "how") for f in findings],
-        proposed_issues=[
-            ProposedIssue(f.repo, f"Prompt: {f.id}", "body", [f.id, "ci:gone:red:x"])
-            for f in findings
-        ],
         notes=list(notes),
         model="m",
         cost_usd=0.35,
@@ -198,10 +194,6 @@ def test_carry_keeps_what_is_open_and_drops_what_is_closed(nights):
     brief = gate.carry(facts, diff, nights.last, nights.config)
     assert brief.mode == "carried" and brief.cost_usd is None
     assert [i.finding_ids for i in brief.items] == [["ci:gadget:red:ci.yml"]]
-    # The ids of a drafted issue identify it on GitHub, so they stay whole.
-    assert [i.finding_ids for i in brief.proposed_issues] == [
-        ["ci:gadget:red:ci.yml", "ci:gone:red:x"]
-    ]
     assert "2026-06-01" in brief.headline and "1 of the 2 items" in brief.headline
     assert "From 2026-06-01: I did not read the log." in brief.notes
 
