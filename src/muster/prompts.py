@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from muster import openwork
 from muster.models import Facts, Finding, severity_rank, severity_tally, unit_severity, units
 
 DEFAULT_MIN_SEVERITY = "medium"
@@ -50,6 +51,9 @@ class ProposedIssue:
     key: str
     finding_ids: tuple[str, ...] = ()
     severity: str = "info"
+    branch: str = "main"
+    # How to tell that the work is done or under way; None: no way to tell.
+    fix: openwork.Fix | None = field(default=None, compare=False, repr=False)
 
 
 def _plain(value: Any) -> str | None:
@@ -496,6 +500,36 @@ def _kind(finding: Finding) -> tuple[str, _Writer] | None:
     return None
 
 
+def _fix(name: str, findings: list[Finding]) -> openwork.Fix | None:
+    evidence = findings[0].evidence
+    if name == "vulns":
+        return openwork.upgrades(findings)
+    if name.startswith("ci:red:"):
+        workflow_id = evidence.get("workflow_id")
+        return openwork.Fix(
+            (_workflow_path(str(evidence.get("workflow"))),),
+            workflow_id=workflow_id if isinstance(workflow_id, int) else None,
+        )
+    if name == "actions:unpinned-actions":
+        rows = [row for row in evidence.get("actions") or [] if isinstance(row, dict)]
+        rows = [row for row in rows if _plain(row.get("uses"))]
+        files = {_workflow_path(f) for row in rows for f in _plains(row.get("workflows"))}
+        actions = {row["uses"].partition("@")[0] for row in rows}
+        return openwork.pins(actions, tuple(sorted(files)))
+    if name == "actions:missing-permissions":
+        files = {_workflow_path(f) for f in _plains(evidence.get("workflows"))}
+        return openwork.permissions(tuple(sorted(files)))
+    if name == "deps:dependabot-config":
+        detected = evidence.get("detected_from")
+        pip = _plains(detected.get("pip")) if isinstance(detected, dict) else []
+        return openwork.dependabot(
+            _plain(evidence.get("config")),
+            _plains(evidence.get("missing")),
+            any(path.rsplit("/", 1)[-1] == "uv.lock" for path in pip),
+        )
+    return None
+
+
 def draft(facts: Facts, min_severity: str = DEFAULT_MIN_SEVERITY) -> list[ProposedIssue]:
     """The prompts for these findings, worst first.
 
@@ -538,6 +572,8 @@ def draft(facts: Facts, min_severity: str = DEFAULT_MIN_SEVERITY) -> list[Propos
                 key=f"{repo}:{name}",
                 finding_ids=tuple(f.id for f in fixable),
                 severity=severity,
+                branch=branches.get(repo, "main"),
+                fix=_fix(name, fixable),
             )
         )
     issues.sort(key=lambda issue: (-severity_rank(issue.severity), issue.repo, issue.key))

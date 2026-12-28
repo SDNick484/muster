@@ -69,7 +69,7 @@ TITLE_CHARS = 200
 SEP = " \u00b7 "  # middle dot
 FILE_HINT = (
     "Prompts for a coding agent, written from the findings above. `muster file` shows them in"
-    " full, skips what is already open, and creates nothing until told to."
+    " full, skips what is open, fixed, or under way, and creates nothing until told to."
 )
 FILE_HINT_HTML = FILE_HINT.replace("`muster file`", "<code>muster file</code>")
 

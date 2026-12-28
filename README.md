@@ -123,8 +123,22 @@ muster file '*:widget:*' --min-severity low
 ```
 
 Accepted findings are left out. An issue that is already open is not filed
-again, even when more advisories have turned up since. The brief lists what is
-ready under "Ready to file".
+again, even when more advisories have turned up since. The brief lists what the
+findings call for under "Ready to file".
+
+`muster file` also checks whether the work is already done or under way. It
+reads the files themselves, because a title proves nothing:
+
+- Fixed on the default branch since the run, or, for a red workflow, green
+  since: skipped.
+- Fixed in full by an open pull request from a branch of the same repo:
+  skipped, with a link. This includes Dependabot's. Pull requests from forks do
+  not count.
+- An open pull request changes the same files but leaves some of it: still
+  filed, with a note in the plan.
+
+It cannot tell whether a pull request will turn a red workflow green, so read
+the open ones before filing that prompt.
 
 A workflow that attackers could exploit (script injection, or a checkout of a
 pull request's head) gets no issue: on a public repo that would announce the

@@ -132,15 +132,15 @@ def test_red_ci_says_to_rule_out_a_transient_failure_first():
 
 
 def test_an_open_issue_is_found_again_when_the_advisories_change():
-    route = "repos/octo/widget/issues"
+    route, pulls = "repos/octo/widget/issues", "repos/octo/widget/pulls"
     fleet = facts(advisory()).repos
-    (first,) = plan_issues(draft(facts(advisory())), FakeGH(routes={route: []}), fleet)
+    (first,) = plan_issues(draft(facts(advisory())), FakeGH(routes={route: [], pulls: []}), fleet)
     filed = [{"title": "Prompt: reworded", "body": first.body, "html_url": "https://github.com/octo/widget/issues/1"}]
     later = draft(facts(advisory(), advisory(number=2), advisory("vite", 3)))
-    (again,) = plan_issues(later, FakeGH(routes={route: filed}), fleet)
+    (again,) = plan_issues(later, FakeGH(routes={route: filed, pulls: []}), fleet)
     assert again.existing_url and not again.to_create
     # Another kind of work in the same repo is another issue.
-    (other,) = plan_issues(draft(facts(red())), FakeGH(routes={route: filed}), fleet)
+    (other,) = plan_issues(draft(facts(red())), FakeGH(routes={route: filed, pulls: []}), fleet)
     assert other.to_create
 
 
